@@ -1,0 +1,231 @@
+#include "ik_ternary.h"
+
+#include "ggml-quants.h"
+
+#include <stdint.h>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+
+#define TERNARY_SIMD __attribute__((target("avx512f,avx512bw,avx512vbmi,fma,f16c,bmi2")))
+
+enum {
+    TERNARY_ROWS = 64,
+    TRITS_PER_CODE = 5,
+    TERNARY_GROUPS = (MINI_TERNARY_BLOCK + TRITS_PER_CODE - 1) / TRITS_PER_CODE,
+    ENCODE_BITS = 2 * TRITS_PER_CODE,
+    MAX_TERNARY_COLUMNS = 8192,
+};
+
+// Pack five ternary weights per byte. Each 128-weight block ends with a
+// three-trit group. Keep the original FP16 scales and group bytes by column.
+typedef struct {
+    ggml_half scales[TERNARY_ROWS];
+    uint8_t codes[TERNARY_GROUPS][TERNARY_ROWS];
+} TernaryWeights;
+
+_Static_assert(sizeof(TernaryWeights) == MINI_TERNARY_BYTES * TERNARY_ROWS,
+               "incorrect ternary weights size");
+
+typedef struct {
+    __m512i low[2];
+    __m512i high[2];
+} TernaryLookup;
+
+bool mini_ternary_can_pack(const struct ggml_tensor *tensor)
+{
+    if (tensor->type != GGML_TYPE_PQ2_0 || tensor->ne[1] % TERNARY_ROWS ||
+        tensor->ne[2] != 1 || tensor->ne[3] != 1 || tensor->ne[0] <= 0 ||
+        tensor->ne[0] > MAX_TERNARY_COLUMNS || tensor->ne[0] % MINI_TERNARY_BLOCK ||
+        !__builtin_cpu_supports("avx512vbmi") || !__builtin_cpu_supports("avx512bw") ||
+        !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c") ||
+        !__builtin_cpu_supports("bmi2")) {
+        return false;
+    }
+    // PQ2_0 permits a fourth code. The compact format requires ternary data.
+    const block_pq2_0 *blocks = tensor->data;
+    const size_t count = ggml_nbytes(tensor) / sizeof(*blocks);
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t b = 0; b < sizeof(blocks[i].qs); ++b) {
+            const unsigned q = blocks[i].qs[b];
+            if (q & (q >> 1) & 0x55u) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void mini_ternary_pack(const struct ggml_tensor *source, struct ggml_tensor *packed)
+{
+    const size_t blocks = (size_t)source->ne[0] / MINI_TERNARY_BLOCK;
+    const size_t tiles = (size_t)source->ne[1] / TERNARY_ROWS;
+    const block_pq2_0 *input = source->data;
+    TernaryWeights *output = packed->data;
+    uint8_t encode[1 << ENCODE_BITS];
+    for (unsigned bits = 0; bits < sizeof(encode); ++bits) {
+        int code = 0;
+        for (int shift = ENCODE_BITS - 2; shift >= 0; shift -= 2) {
+            code = 3 * code + (int)((bits >> shift) & 3u) - 1;
+        }
+        // Permutes use the seven low bits. Bit 7 negates the dot product.
+        encode[bits] = (uint8_t)(code < 0 ? 128 - code : code);
+    }
+    for (size_t tile = 0; tile < tiles; ++tile) {
+        for (size_t ib = 0; ib < blocks; ++ib) {
+            TernaryWeights *dst = &output[tile * blocks + ib];
+            for (size_t row = 0; row < TERNARY_ROWS; ++row) {
+                const block_pq2_0 *src = &input[(tile * TERNARY_ROWS + row) * blocks + ib];
+                dst->scales[row] = src->d;
+                // Five 2-bit codes always fit in two source bytes.
+                for (int g = 0; g < TERNARY_GROUPS - 1; ++g) {
+                    const int bit = ENCODE_BITS * g;
+                    const uint8_t *bytes = src->qs + bit / 8;
+                    const unsigned bits = bytes[0] | ((unsigned)bytes[1] << 8);
+                    dst->codes[g][row] = encode[(bits >> (bit % 8)) & (sizeof(encode) - 1)];
+                }
+                // Pad the last three codes with two neutral codes (weight 0).
+                const unsigned tail = (src->qs[sizeof(src->qs) - 1] >> 2) | (1u << 6) | (1u << 8);
+                dst->codes[TERNARY_GROUPS - 1][row] = encode[tail];
+            }
+        }
+    }
+}
+
+static TERNARY_SIMD void prepare_lookup(const block_q8_K128 *activation, TernaryLookup *tables)
+{
+    for (int group = 0; group < TERNARY_GROUPS; ++group) {
+        const int8_t *values = activation->qs + group * TRITS_PER_CODE;
+        const int count = group == TERNARY_GROUPS - 1 ? 3 : TRITS_PER_CODE;
+        // Build the dot products from the low digit up, expanding each
+        // partial dot product with the three possible next weights.
+        int16_t sums[243];
+        sums[0] = 0;
+        int size = 1;
+        for (int j = 0; j < count; ++j) {
+            for (int i = 0; i < size; ++i) {
+                const int sum = sums[i];
+                sums[i] = sum - values[j];
+                sums[i + size] = sum;
+                sums[i + 2 * size] = sum + values[j];
+            }
+            size *= 3;
+        }
+        uint8_t low[128] = {0};
+        uint8_t high[128] = {0};
+        // Store zero and positive balanced codes. The sign bit handles the rest.
+        const int middle = size / 2;
+        for (int code = 0; code <= middle; ++code) {
+            const int sum = sums[middle + code];
+            low[code] = (uint8_t)sum;
+            high[code] = (uint8_t)((uint16_t)sum >> 8);
+        }
+        tables[group].low[0] = _mm512_loadu_si512(low);
+        tables[group].low[1] = _mm512_loadu_si512(low + 64);
+        tables[group].high[0] = _mm512_loadu_si512(high);
+        tables[group].high[1] = _mm512_loadu_si512(high + 64);
+    }
+}
+
+static TERNARY_SIMD void block_dot(const TernaryWeights *weights, const TernaryLookup *tables,
+                                  __m512i *sum_low, __m512i *sum_high)
+{
+    const __m512i zero = _mm512_setzero_si512();
+    const uint64_t low_lanes = UINT64_C(0x00ff00ff00ff00ff);
+    __m512i sums[2] = { zero, zero };
+    // An exact sum of 128 int8 activations weighted by trits fits in int16.
+    for (int group = 0; group < TERNARY_GROUPS; ++group) {
+        const __m512i code = _mm512_loadu_si512(weights->codes[group]);
+        const TernaryLookup *table = &tables[group];
+        const __m512i low = _mm512_permutex2var_epi8(table->low[0], code, table->low[1]);
+        const __m512i high = _mm512_permutex2var_epi8(table->high[0], code, table->high[1]);
+        const uint64_t negative = _mm512_movepi8_mask(code);
+        const __m512i a = _mm512_unpacklo_epi8(low, high);
+        const __m512i b = _mm512_unpackhi_epi8(low, high);
+        const __m512i signed_a = _mm512_mask_sub_epi16(a, _pext_u64(negative, low_lanes), zero, a);
+        const __m512i signed_b = _mm512_mask_sub_epi16(b, _pext_u64(negative, ~low_lanes), zero, b);
+        sums[0] = _mm512_add_epi16(sums[0], signed_a);
+        sums[1] = _mm512_add_epi16(sums[1], signed_b);
+    }
+    *sum_low = sums[0];
+    *sum_high = sums[1];
+}
+
+static TERNARY_SIMD void matvec(const struct ggml_tensor *weights, const block_q8_K128 *activation,
+                              float *output, int worker, int workers)
+{
+    const size_t tiles = (size_t)weights->ne[1] / TERNARY_ROWS;
+    const size_t begin = tiles * worker / workers;
+    const size_t end = tiles * (worker + 1) / workers;
+    if (begin == end) {
+        return;
+    }
+    const int blocks = (int)weights->ne[0] / MINI_TERNARY_BLOCK;
+    TernaryLookup lookup[blocks][TERNARY_GROUPS];
+    for (int ib = 0; ib < blocks; ++ib) {
+        prepare_lookup(&activation[ib], lookup[ib]);
+    }
+
+    const TernaryWeights *packed = weights->data;
+    for (size_t tile = begin; tile < end; ++tile) {
+        __m512 out[4] = {0};
+        for (int ib = 0; ib < blocks; ++ib) {
+            const TernaryWeights *block = &packed[tile * blocks + ib];
+            __m512i low, high;
+            block_dot(block, lookup[ib], &low, &high);
+            // Undo the lane interleave from unpacklo/unpackhi.
+            const __m512i dot01 = _mm512_permutex2var_epi64(low, _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11), high);
+            const __m512i dot23 = _mm512_permutex2var_epi64(low, _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15), high);
+            const __m512i dot[4] = {
+                _mm512_cvtepi16_epi32(_mm512_castsi512_si256(dot01)),
+                _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(dot01, 1)),
+                _mm512_cvtepi16_epi32(_mm512_castsi512_si256(dot23)),
+                _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(dot23, 1))
+            };
+            // Match IK's accumulation order and one rounded FMA per block.
+            const __m512 scale_y = _mm512_set1_ps(activation[ib].d);
+            for (int i = 0; i < 4; ++i) {
+                const __m256i scale_half = _mm256_loadu_si256((const __m256i *)(block->scales + 16 * i));
+                const __m512 scale = _mm512_mul_ps(_mm512_cvtph_ps(scale_half), scale_y);
+                out[i] = _mm512_fmadd_ps(scale, _mm512_cvtepi32_ps(dot[i]), out[i]);
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            _mm512_storeu_ps(output + tile * TERNARY_ROWS + 16 * i, out[i]);
+        }
+    }
+}
+
+void mini_ternary_matvec(const struct ggml_tensor *weights, const void *activation,
+                         float *output, int worker, int workers)
+{
+    matvec(weights, activation, output, worker, workers);
+}
+
+#else
+
+bool mini_ternary_can_pack(const struct ggml_tensor *tensor)
+{
+    (void)tensor;
+    return false;
+}
+
+void mini_ternary_pack(const struct ggml_tensor *source, struct ggml_tensor *packed)
+{
+    (void)source;
+    (void)packed;
+    GGML_ABORT("unsupported ternary packing");
+}
+
+void mini_ternary_matvec(const struct ggml_tensor *weights, const void *activation,
+                         float *output, int worker, int workers)
+{
+    (void)weights;
+    (void)activation;
+    (void)output;
+    (void)worker;
+    (void)workers;
+    GGML_ABORT("unsupported ternary kernel");
+}
+
+#endif
