@@ -3,6 +3,8 @@
 #include "ggml-quants.h"
 
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -34,7 +36,8 @@ typedef struct {
 
 bool mini_ternary_can_pack(const struct ggml_tensor *tensor)
 {
-    if (tensor->type != GGML_TYPE_PQ2_0 || tensor->ne[1] % TERNARY_ROWS ||
+    if (tensor->type != GGML_TYPE_PQ2_0 || !tensor->data ||
+        tensor->ne[1] <= 0 || tensor->ne[1] % TERNARY_ROWS ||
         tensor->ne[2] != 1 || tensor->ne[3] != 1 || tensor->ne[0] <= 0 ||
         tensor->ne[0] > MAX_TERNARY_COLUMNS || tensor->ne[0] % MINI_TERNARY_BLOCK ||
         !__builtin_cpu_supports("avx512vbmi") || !__builtin_cpu_supports("avx512bw") ||
@@ -94,36 +97,52 @@ void mini_ternary_pack(const struct ggml_tensor *source, struct ggml_tensor *pac
 
 static TERNARY_SIMD void prepare_lookup(const block_q8_K128 *activation, TernaryLookup *tables)
 {
+    // Each positive code splits into a low three-trit code in [-13, 13]
+    // and a multiple of 27. These lane masks select coefficients -1 and +1.
+    static const __mmask32 low_digit[3][2] = {
+        {0x49249249u, 0x24924924u},
+        {0x381c0e07u, 0x070381c0u},
+        {0xf80001ffu, 0x07fc0000u},
+    };
+    static const __mmask32 high_digit[4][2][2] = {
+        {{0x00000000u, 0xffffc000u}, {0x00000000u, 0x00000000u}},
+        {{0xfffffe00u, 0x000001ffu}, {0x00000000u, 0xfffffe00u}},
+        {{0x0000000fu, 0x80000000u}, {0x00000000u, 0xffffffffu}},
+        {{0xfc000000u, 0x03ffffffu}, {0xfc000000u, 0x03ffffffu}}
+    };
+    // Each lane selects (code + 13) % 27 from the low sums.
+    static const uint16_t indices[4][32] = {
+        {13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17},
+        {18, 19, 20, 21, 22, 23, 24, 25, 26, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22},
+        {23, 24, 25, 26, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 0},
+        {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 0, 1, 2, 3, 4, 5}
+    };
+    const __m512i zero = _mm512_setzero_si512();
     for (int group = 0; group < TERNARY_GROUPS; ++group) {
         const int8_t *values = activation->qs + group * TRITS_PER_CODE;
-        const int count = group == TERNARY_GROUPS - 1 ? 3 : TRITS_PER_CODE;
-        // Build the dot products from the low digit up, expanding each
-        // partial dot product with the three possible next weights.
-        int16_t sums[243];
-        sums[0] = 0;
-        int size = 1;
-        for (int j = 0; j < count; ++j) {
-            for (int i = 0; i < size; ++i) {
-                const int sum = sums[i];
-                sums[i] = sum - values[j];
-                sums[i + size] = sum;
-                sums[i + 2 * size] = sum + values[j];
-            }
-            size *= 3;
+        __m512i low_sums = zero;
+        for (int dig = 0; dig < 3; ++dig) {
+            const __m512i v = _mm512_set1_epi16(values[dig]);
+            low_sums = _mm512_mask_sub_epi16(low_sums, low_digit[dig][0], low_sums, v);
+            low_sums = _mm512_mask_add_epi16(low_sums, low_digit[dig][1], low_sums, v);
         }
-        uint8_t low[128] = {0};
-        uint8_t high[128] = {0};
-        // Store zero and positive balanced codes. The sign bit handles the rest.
-        const int middle = size / 2;
-        for (int code = 0; code <= middle; ++code) {
-            const int sum = sums[middle + code];
-            low[code] = (uint8_t)sum;
-            high[code] = (uint8_t)((uint16_t)sum >> 8);
+        // The final group has three trits and needs no high-digit inputs.
+        const __m512i a = group == TERNARY_GROUPS - 1 ? zero : _mm512_set1_epi16(values[3]);
+        const __m512i b = group == TERNARY_GROUPS - 1 ? zero : _mm512_set1_epi16(values[4]);
+        __m256i lo[4], hi[4];
+        for (int part = 0; part < 4; ++part) {
+            __m512i sum = _mm512_permutexvar_epi16(_mm512_loadu_si512(indices[part]), low_sums);
+            sum = _mm512_mask_sub_epi16(sum, high_digit[part][0][0], sum, a);
+            sum = _mm512_mask_add_epi16(sum, high_digit[part][0][1], sum, a);
+            sum = _mm512_mask_sub_epi16(sum, high_digit[part][1][0], sum, b);
+            sum = _mm512_mask_add_epi16(sum, high_digit[part][1][1], sum, b);
+            lo[part] = _mm512_cvtepi16_epi8(sum);
+            hi[part] = _mm512_cvtepi16_epi8(_mm512_srli_epi16(sum, 8));
         }
-        tables[group].low[0] = _mm512_loadu_si512(low);
-        tables[group].low[1] = _mm512_loadu_si512(low + 64);
-        tables[group].high[0] = _mm512_loadu_si512(high);
-        tables[group].high[1] = _mm512_loadu_si512(high + 64);
+        for (int i = 0; i < 2; ++i) {
+            tables[group].low[i] = _mm512_inserti64x4(_mm512_castsi256_si512(lo[2*i]), lo[2*i+1], 1);
+            tables[group].high[i] = _mm512_inserti64x4(_mm512_castsi256_si512(hi[2*i]), hi[2*i+1], 1);
+        }
     }
 }
 
@@ -229,3 +248,34 @@ void mini_ternary_matvec(const struct ggml_tensor *weights, const void *activati
 }
 
 #endif
+
+bool mini_ternary_repack_ffn(struct ggml_tensor *tensor)
+{
+    const char *name = ggml_get_name(tensor);
+    const char *projection = strncmp(name, "blk.", 4) == 0 ? strchr(name + 4, '.') : NULL;
+    if (!projection || (strcmp(projection, ".ffn_gate.weight") && strcmp(projection, ".ffn_up.weight")) ||
+        tensor->extra || !ggml_is_contiguous(tensor) || !mini_ternary_can_pack(tensor)) {
+        return false;
+    }
+
+    const size_t row_size = ggml_row_size(MINI_TYPE_PQ2_COMPACT, tensor->ne[0]);
+    const size_t size = row_size * (size_t)tensor->ne[1];
+    // Stage the packed tiles before writing them back to the original allocation.
+    void *data = malloc(size);
+    if (!data) {
+        return false;
+    }
+
+    struct ggml_tensor packed = *tensor;
+    packed.data = data;
+    mini_ternary_pack(tensor, &packed);
+    memcpy(tensor->data, data, size);
+    free(data);
+
+    tensor->type = MINI_TYPE_PQ2_COMPACT;
+    tensor->nb[0] = MINI_TERNARY_BYTES;
+    tensor->nb[1] = row_size;
+    tensor->nb[2] = size;
+    tensor->nb[3] = size;
+    return true;
+}

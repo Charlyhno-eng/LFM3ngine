@@ -1,4 +1,4 @@
-# Add the compact tied-output kernel to the pinned IK backend. Generate build
+# Add the compact ternary kernel to the pinned IK backend. Generate build
 # copies so switching configurations leaves the dependency source untouched.
 function(mini_ik_replace variable before after)
     string(FIND "${${variable}}" "${before}" position)
@@ -99,3 +99,32 @@ mini_ik_replace(ik_model_code [=[
     }
 ]=])
 mini_ik_add_patched_source(llama "${ik_model_source}" "${ik_model_code}")
+
+set(ik_runtime_source "${ik_SOURCE_DIR}/src/llama.cpp")
+set(ik_ffn_source "${ik_SOURCE_DIR}/src/llama-build-context.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ik_runtime_source}" "${ik_ffn_source}")
+
+file(READ "${ik_runtime_source}" ik_runtime_code)
+mini_ik_replace(ik_runtime_code [=[#include "llama-build-context.h"]=] [=[#include "llama-build-context.h"
+#include "ik_ternary.h"]=])
+mini_ik_replace(ik_runtime_code [=[
+                    iqk_repack_tensor(it.second);
+                    if (it.second->type != orig_type) ++n_repacked;
+]=] [=[
+                    if (model.arch != LLM_ARCH_QWEN35 || !mini_ternary_repack_ffn(it.second)) {
+                        iqk_repack_tensor(it.second);
+                    }
+                    if (it.second->type != orig_type) ++n_repacked;
+]=])
+mini_ik_add_patched_source(llama "${ik_runtime_source}" "${ik_runtime_code}")
+
+file(READ "${ik_ffn_source}" ik_ffn_code)
+mini_ik_replace(ik_ffn_code [=[#include "llama-build-context.h"]=] [=[#include "llama-build-context.h"
+#include "ik_ternary.h"]=])
+mini_ik_replace(ik_ffn_code [=[
+        up && gate && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
+]=] [=[
+        up && gate && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
+        up->type != MINI_TYPE_PQ2_COMPACT && gate->type != MINI_TYPE_PQ2_COMPACT &&
+]=])
+mini_ik_add_patched_source(llama "${ik_ffn_source}" "${ik_ffn_code}")

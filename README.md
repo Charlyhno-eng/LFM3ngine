@@ -54,16 +54,36 @@ distinct physical cores within the process's allowed CPU set. Use
   --prompt 'Write a detailed story about an explorer visiting Mars. Include many details and dialogue.'
 ```
 
-On the i7-1195G7, the median of three runs rose from **23.17 to 24.50 tok/s**
-with the same PQ2_0 GGUF and each version's default settings. Throughput
-excludes model loading and time to first token. Median time from prompt
-submission to the first token rose from 0.28 to 0.33 s.
+On the i7-1195G7, vectorized lookup preparation and compact packing of the FFN
+gate and up projections raised median throughput from **48.09 to 48.92 tok/s
+(+1.73%)**. Five interleaved runs per version used the command above and the
+same PQ2_0 GGUF, with commit `335170a` as the baseline. Throughput excludes
+model loading and time to first token.
+Median time from prompt submission to the first token rose from 0.22 to 0.28 s.
+
+The compact layout reads 28 bytes per 128 weights in these projections, down
+from 34. It retains the original ternary values and FP16 scales. The
+optimization uses AVX-512 VBMI and requires runtime weight repacking.
+Across five prompts in greedy mode and with seed 2026, all 1,280 token IDs and
+their full-vocabulary logit checksums matched the baseline at three threads.
 
 ## Optimization record
 
-These results apply to the tested i7-1195G7 desktop session. The table
-includes exploratory runs with varying background load. Only the comparison
-above used three interleaved runs per version with the same benchmark.
+The following exploratory runs used the same i7-1195G7. Four-thread runs in
+this table were compared against the previous kernel at four threads.
+
+| Experiment | Result | Decision |
+| --- | --- | --- |
+| Thread sweep | Two threads reached 44.24 tok/s and four reached 50.35–50.57. Five, six, and eight reached 47.22, 47.11, and 43.42 respectively. Four threads produced a different greedy token sequence from three on the Mars prompt. | Keep the three-thread default for the reference output. |
+| Compact FFN gate and up with SIMD lookup preparation | Around 51.3–51.8 tok/s in exploratory four-thread runs. The earlier scalar preparation cost too much on intermediate layers. | Pack the gate and up projections. |
+| Compact FFN down or all eligible projections | Compact down alone reached 48.98 tok/s. Compacting all eligible projections reached 52.00 on the short prompt. On a long prompt, that variant took 2.79 s to the first token, versus 1.94 s with compact gate and up at a similar decoding rate. | Limit internal packing to gate and up. |
+| VNNI loop restructuring, GFNI unpacking, and software prefetch | The fastest variants stayed within ordinary run-to-run variation. Prefetching internal weights reduced throughput in exploratory runs. | Keep the existing internal IQK kernels for other projections. |
+
+### Earlier measurements
+
+A previous three-run comparison on this processor reported **23.17 to
+24.50 tok/s** at each version's defaults. Median time to first token was
+0.28 to 0.33 s. The experiments below include runs with varying background load.
 
 | Experiment | Result | Decision |
 | --- | --- | --- |

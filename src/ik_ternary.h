@@ -13,6 +13,7 @@ extern "C" {
 
 bool mini_ternary_can_pack(const struct ggml_tensor *tensor);
 void mini_ternary_pack(const struct ggml_tensor *source, struct ggml_tensor *packed);
+bool mini_ternary_repack_ffn(struct ggml_tensor *tensor);
 void mini_ternary_matvec(const struct ggml_tensor *weights, const void *activation,
                          float *output, int worker, int workers);
 
