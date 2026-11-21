@@ -95,7 +95,7 @@ static gboolean show_resources(gpointer data)
         unsigned long mapped_pages, resident_pages;
         if (gui->page_size > 0 && fscanf(statm, "%lu %lu", &mapped_pages, &resident_pages) == 2) {
             const double mib = (double)resident_pages * (double)gui->page_size / (1024.0 * 1024.0);
-            g_snprintf(label, sizeof(label), "RAM %.0f Mio", mib);
+            g_snprintf(label, sizeof(label), "RAM %.0f MiB", mib);
             gtk_label_set_text(gui->ram, label);
         }
         fclose(statm);
@@ -128,7 +128,7 @@ static void start_question(Gui *gui, char *question)
     if (gtk_text_buffer_get_char_count(gui->buffer)) {
         append(gui, "\n\n", NULL);
     }
-    append(gui, "Vous\n", "speaker");
+    append(gui, "You\n", "speaker");
     append(gui, question, NULL);
     append(gui, "\n\nBonsai\n", "speaker");
     gtk_text_view_scroll_mark_onscreen(gui->transcript, gui->bottom);
@@ -144,7 +144,7 @@ static void start_question(Gui *gui, char *question)
     g_cond_signal(&gui->request);
     g_mutex_unlock(&gui->lock);
 
-    gtk_label_set_text(gui->status, "Génération…");
+    gtk_label_set_text(gui->status, "Generating…");
     show_rate(gui, (MiniStats){0});
     refresh_controls(gui);
 }
@@ -180,15 +180,15 @@ static gboolean apply_update(gpointer data)
     gui->phase = phase;
     gui->stopping = false;
     if (phase == READY) {
-        const char *status = "Prêt";
+        const char *status = "Ready";
         if (result.error) {
             status = result.error;
         } else if (result.context_reset) {
-            status = result.status == MINI_STOPPED ? "Arrêté · Contexte réinitialisé" : "Contexte réinitialisé";
+            status = result.status == MINI_STOPPED ? "Stopped · Context reset" : "Context reset";
         } else if (result.status == MINI_STOPPED) {
-            status = "Génération arrêtée";
+            status = "Generation stopped";
         } else if (result.status == MINI_LIMIT) {
-            status = "Limite de réponse atteinte";
+            status = "Response limit reached";
         }
         gtk_label_set_text(gui->status, status);
         if (gui->queued_question) {
@@ -201,7 +201,7 @@ static gboolean apply_update(gpointer data)
         gtk_label_set_text(gui->status, result.error);
         if (gui->queued_question) {
             if (*gtk_entry_get_text(gui->entry)) {
-                append(gui, "Vous\n", "speaker");
+                append(gui, "You\n", "speaker");
                 append(gui, gui->queued_question, NULL);
                 append(gui, "\n\n", NULL);
             } else {
@@ -329,7 +329,7 @@ static void send_question(GtkWidget *widget, gpointer data)
         return;
     }
     if (strlen(draft) > MINI_QUESTION_BYTES) {
-        gtk_label_set_text(gui->status, "Question trop longue pour ce contexte.");
+        gtk_label_set_text(gui->status, "The question is too long for this context.");
         return;
     }
     char *question = g_strchomp(g_strdup(draft));
@@ -337,8 +337,8 @@ static void send_question(GtkWidget *widget, gpointer data)
         start_question(gui, question);
     } else {
         gui->queued_question = question;
-        gtk_label_set_text(gui->status, gui->phase == LOADING ? "Question en attente du modèle…" :
-                           "Question suivante en attente…");
+        gtk_label_set_text(gui->status, gui->phase == LOADING ? "Question queued while the model loads…" :
+                           "Next question queued…");
     }
     gtk_entry_set_text(gui->entry, "");
     refresh_controls(gui);
@@ -354,7 +354,7 @@ static void stop_generation(GtkButton *button, gpointer data)
     }
     gui->stopping = true;
     atomic_store_explicit(&gui->cancel, true, memory_order_relaxed);
-    gtk_label_set_text(gui->status, "Arrêt en cours…");
+    gtk_label_set_text(gui->status, "Stopping…");
     refresh_controls(gui);
 }
 
@@ -370,7 +370,7 @@ static void new_chat(GtkButton *button, gpointer data)
     Gui *gui = data;
     gui->reset_next = true;
     gtk_text_buffer_set_text(gui->buffer, "", 0);
-    gtk_label_set_text(gui->status, "Prêt");
+    gtk_label_set_text(gui->status, "Ready");
     show_rate(gui, (MiniStats){0});
     refresh_controls(gui);
     gtk_widget_grab_focus(GTK_WIDGET(gui->entry));
@@ -392,7 +392,7 @@ static void close_window(GtkWidget *window, gpointer data)
 int mini_gui(const MiniOptions *options)
 {
     if (!gtk_init_check(NULL, NULL)) {
-        fputs("Affichage indisponible. Utilisez --prompt pour le mode terminal.\n", stderr);
+        fputs("Display unavailable. Use --prompt for terminal mode.\n", stderr);
         return 1;
     }
 
@@ -411,7 +411,7 @@ int mini_gui(const MiniOptions *options)
     gtk_header_bar_set_title(GTK_HEADER_BAR(header), "Mini Inference");
     gtk_header_bar_set_subtitle(GTK_HEADER_BAR(header), "Bonsai 2 · 2B · Local");
     gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header), true);
-    gui.clear = gtk_button_new_with_label("Nouveau chat");
+    gui.clear = gtk_button_new_with_label("New chat");
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), gui.clear);
     gtk_window_set_titlebar(GTK_WINDOW(window), header);
 
@@ -444,27 +444,27 @@ int mini_gui(const MiniOptions *options)
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_pack_start(GTK_BOX(body), actions, false, false, 0);
     gui.entry = GTK_ENTRY(gtk_entry_new());
-    gtk_entry_set_placeholder_text(gui.entry, "Écrivez votre question…");
+    gtk_entry_set_placeholder_text(gui.entry, "Enter your question…");
     gtk_box_pack_start(GTK_BOX(actions), GTK_WIDGET(gui.entry), true, true, 0);
-    gui.send = gtk_button_new_with_label("Envoyer");
+    gui.send = gtk_button_new_with_label("Send");
     gtk_style_context_add_class(gtk_widget_get_style_context(gui.send), "suggested-action");
-    gui.stop = gtk_button_new_with_label("Arrêter");
+    gui.stop = gtk_button_new_with_label("Stop");
     gtk_box_pack_end(GTK_BOX(actions), gui.send, false, false, 0);
     gtk_box_pack_end(GTK_BOX(actions), gui.stop, false, false, 0);
 
     GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_box_pack_start(GTK_BOX(body), footer, false, false, 0);
-    gui.status = GTK_LABEL(gtk_label_new("Chargement du modèle…"));
+    gui.status = GTK_LABEL(gtk_label_new("Loading model…"));
     gtk_label_set_xalign(gui.status, 0);
     gtk_label_set_ellipsize(gui.status, PANGO_ELLIPSIZE_END);
     gtk_box_pack_start(GTK_BOX(footer), GTK_WIDGET(gui.status), true, true, 0);
     gui.rate = GTK_LABEL(gtk_label_new("— tok/s"));
     gtk_box_pack_end(GTK_BOX(footer), GTK_WIDGET(gui.rate), false, false, 0);
     gui.cpu = GTK_LABEL(gtk_label_new("CPU —"));
-    gtk_widget_set_tooltip_text(GTK_WIDGET(gui.cpu), "Activité du processus, 100 % équivaut à un processeur logique occupé.");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(gui.cpu), "Process CPU usage. 100% equals one fully utilized logical CPU.");
     gtk_box_pack_end(GTK_BOX(footer), GTK_WIDGET(gui.cpu), false, false, 0);
     gui.ram = GTK_LABEL(gtk_label_new("RAM —"));
-    gtk_widget_set_tooltip_text(GTK_WIDGET(gui.ram), "Mémoire résidente du processus (RSS).");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(gui.ram), "Resident memory used by the process (RSS).");
     gtk_box_pack_end(GTK_BOX(footer), GTK_WIDGET(gui.ram), false, false, 0);
 
     g_signal_connect(gui.entry, "changed", G_CALLBACK(entry_changed), &gui);

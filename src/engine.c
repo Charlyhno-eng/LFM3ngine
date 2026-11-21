@@ -141,7 +141,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
 {
     MiniEngine *engine = calloc(1, sizeof(*engine));
     if (!engine) {
-        *error = "Mémoire insuffisante pour démarrer.";
+        *error = "Insufficient memory to start.";
         return NULL;
     }
 
@@ -160,7 +160,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     model.progress_callback = continue_loading;
     model.progress_callback_user_data = cancel;
     engine->model = llama_model_load_from_file(options->model_path, model);
-    *error = "Impossible de charger le fichier GGUF.";
+    *error = "Could not load the GGUF file.";
     if (!engine->model) {
         goto failed;
     }
@@ -168,7 +168,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     char arch[32] = {0};
     llama_model_meta_val_str(engine->model, "general.architecture", arch, sizeof(arch));
     const char *chat = llama_model_chat_template(engine->model, NULL);
-    *error = "Un modèle Bonsai 2 / Qwen 3.5 avec gabarit ChatML est requis.";
+    *error = "A Bonsai 2 / Qwen 3.5 model with a ChatML template is required.";
     if (strcmp(arch, "qwen35") || !chat || !strstr(chat, "enable_thinking") ||
         !strstr(chat, "<|im_start|>")) {
         goto failed;
@@ -178,6 +178,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     // Text-only ChatML from the Bonsai 2 GGUF, with enable_thinking=false.
     const char start[] = "<|im_start|>user\n";
     const char turn[] = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    // Keep these model hints in French to preserve French response behavior.
     const char french_turn[] = "<|im_end|>\n<|im_start|>assistant\n<think>\n"
                                "Le message est écrit en français.\n"
                                "</think>\n\n";
@@ -238,7 +239,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     context.no_perf = true;
 #endif
     engine->context = llama_init_from_model(engine->model, context);
-    *error = "Impossible d’allouer le contexte du modèle.";
+    *error = "Could not allocate the model context.";
     if (!engine->context) {
         goto failed;
     }
@@ -559,7 +560,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     const int start = user_start + engine->start_count;
     llama_token *prompt = engine->prompt;
 
-    result.error = "Question trop longue pour ce contexte.";
+    result.error = "The question is too long for this context.";
     if (length > MINI_QUESTION_BYTES) {
         return result;
     }
@@ -571,7 +572,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
         --length;
     }
     if (!length) {
-        result.error = "Écrivez une question avant d’envoyer.";
+        result.error = "Enter a question before sending.";
         return result;
     }
     const llama_token *turn = engine->turn;
@@ -711,7 +712,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
             piece = malloc((size_t)-bytes);
             if (!piece) {
                 result.status = MINI_ERROR;
-                result.error = "Mémoire insuffisante pour afficher la réponse.";
+                result.error = "Insufficient memory to display the response.";
                 return result;
             }
             bytes = token_to_piece(engine->vocab, token, piece, -bytes, 0, false);
@@ -727,6 +728,6 @@ decoding_failed:
     mini_reset(engine);
     result.status = MINI_ERROR;
     result.context_reset = true;
-    result.error = "Le modèle a échoué pendant le calcul de la réponse.";
+    result.error = "The model failed while generating the response.";
     return result;
 }

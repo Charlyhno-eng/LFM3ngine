@@ -1,11 +1,12 @@
 # Mini Inference
 
-## But du projet
+## Project goal
 
-Faire tourner le modèle local Ternary Bonsai 2 2B (GGUF PQ2_0) dans un chat Linux léger, en vue d’un usage sur du matériel IoT. L’application est écrite en C11, avec une interface GTK 3 et un mode terminal. Elle appelle le moteur d’inférence C/C++ via son API C.
+Run the local Ternary Bonsai 2 2B model (PQ2_0 GGUF) in a lightweight Linux chat for IoT hardware. The application is written in C11, provides a GTK 3 interface and a terminal mode, and calls the C/C++ inference engine through its C API.
 
-## Améliorations apportées
+## Current behavior
 
-- L’utilisateur peut saisir et envoyer la première question pendant le chargement. Les réponses s’affichent au fil de la génération, avec arrêt et réutilisation du contexte entre les échanges.
-- L’interface affiche le débit en tokens/s, la RAM résidente et le pourcentage CPU du processus.
-- Sur x86-64, le moteur ik_llama.cpp optimisé pour Bonsai porte le débit médian de 21,5 à 45,1 tokens/s en terminal sur l’i7-1195G7 testé. L’option `--low-memory` réduit l’empreinte RAM, et `MINI_GUI=OFF` permet une compilation sans GTK pour l’embarqué. Les commandes et mesures sont dans le [README](README.md).
+- The user can queue the first question while the model loads. Responses stream as they are generated, generation can be stopped, and the context is reused across turns.
+- The interface reports tokens per second, resident memory, and process CPU usage.
+- The x86-64 build defaults to the Bonsai-optimized ik_llama.cpp backend. For embedded builds, `MINI_GUI=OFF` disables GTK and `--low-memory` reduces the runtime memory footprint.
+- Consult the [optimization record](README.md#optimization-record) before revisiting a performance experiment. The earlier project notes reported a median increase from 21.5 to 45.1 tokens/s on the i7-1195G7. The comparison protocol for that result was unavailable when the later tests were documented.

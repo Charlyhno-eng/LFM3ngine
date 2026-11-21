@@ -50,16 +50,16 @@ static const char *find_model(void)
 static void usage(FILE *stream, const char *program)
 {
     fprintf(stream,
-            "Usage : %s [options]\n"
-            "  -m, --model FICHIER    Chemin vers le GGUF\n"
-            "  -t, --threads N       Threads CPU (jusqu’à %d par défaut)\n"
-            "  -c, --context N       Budget de contexte (défaut 1024 tokens)\n"
-            "  -n, --max-tokens N    Taille maximale d’une réponse (défaut %d)\n"
-            "  -s, --seed N          Graine pour reproduire un essai\n"
-            "  -g, --greedy          Choisit le token le plus probable, pour les comparatifs\n"
-            "  -l, --low-memory      Réduit les buffers de calcul et évite le repacking\n"
-            "  -p, --prompt TEXTE    Pose une question dans le terminal\n"
-            "  -h, --help            Affiche cette aide\n", program, MINI_DEFAULT_THREADS,
+            "Usage: %s [options]\n"
+            "  -m, --model FILE      Path to the GGUF file\n"
+            "  -t, --threads N       CPU threads (up to %d by default)\n"
+            "  -c, --context N       Context budget (default: 1024 tokens)\n"
+            "  -n, --max-tokens N    Maximum response length (default: %d tokens)\n"
+            "  -s, --seed N          Seed for reproducible runs\n"
+            "  -g, --greedy          Select the most likely token for benchmarking\n"
+            "  -l, --low-memory      Reduce compute buffers and skip weight repacking\n"
+            "  -p, --prompt TEXT     Ask a question in the terminal\n"
+            "  -h, --help            Show this help\n", program, MINI_DEFAULT_THREADS,
             DEFAULT_MAX_TOKENS);
 }
 
@@ -149,7 +149,7 @@ int main(int argc, char **argv)
 #ifdef MINI_GUI
         return mini_gui(&options);
 #else
-        fputs("Cette compilation utilise le terminal. Indiquez une question avec --prompt.\n", stderr);
+        fputs("This build runs in the terminal. Pass a question with --prompt.\n", stderr);
         goto invalid;
 #endif
     }
@@ -165,7 +165,7 @@ int main(int argc, char **argv)
     mini_close(engine);
     if (result.stats.tokens) {
         fputc('\n', stdout);
-        fprintf(stderr, "%d tokens | %.2f tok/s | premier token %.2f s\n",
+        fprintf(stderr, "%d tokens | %.2f tok/s | first token %.2f s\n",
                 result.stats.tokens, result.stats.tokens_per_second, result.stats.first_seconds);
     }
     if (result.error) {
