@@ -35,7 +35,6 @@ typedef enum {
     MINI_DONE,
     MINI_LIMIT,
     MINI_STOPPED,
-    MINI_ERROR,
 } MiniStatus;
 
 typedef struct {

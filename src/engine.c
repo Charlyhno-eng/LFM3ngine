@@ -567,7 +567,7 @@ static bool french_question(const char *text, size_t length)
 MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *cancel,
                          MiniOutput output, void *data)
 {
-    MiniResult result = { .status = MINI_ERROR };
+    MiniResult result = {0};
     const double started = now();
     if (atomic_load_explicit(cancel, memory_order_relaxed)) {
         result.status = MINI_STOPPED;
@@ -617,10 +617,6 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     const int prompt_end = start + question_count + turn_count;
     const int new_turn = engine->start_count + question_count + turn_count;
     const int reserve = engine->end_count;
-    const int fresh_reply_room = engine->capacity - new_turn - engine->system_count - reserve;
-    if (fresh_reply_room <= 0) {
-        return result;
-    }
 
     result.error = NULL;
     if (atomic_load_explicit(cancel, memory_order_relaxed)) {
@@ -631,6 +627,8 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     if (engine->position) {
         const int pending_count = engine->pending != LLAMA_TOKEN_NULL;
         const int history_prefix = pending_count + engine->end_count;
+        // The tokenization budget leaves one token for a fresh reply.
+        const int fresh_reply_room = room - question_count + 1;
         // Keep the conversation when there is room for a useful reply.
         int reply_budget = engine->capacity / 8;
         if (reply_budget > engine->max_tokens) {
@@ -675,7 +673,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     }
     engine->pending = LLAMA_TOKEN_NULL;
 
-    uint64_t rng = random_seed(engine->seed);
+    uint64_t rng = engine->greedy ? 0 : random_seed(engine->seed);
     llama_token recent[PENALTY_WINDOW];
     if (!engine->greedy) {
         memset(engine->recent_counts, 0, (size_t)engine->vocab_size);
@@ -686,11 +684,10 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
         limit = engine->max_tokens;
     }
     double first_token = 0.0;
-    result.status = MINI_LIMIT;
     while (result.stats.tokens < limit) {
         if (atomic_load_explicit(cancel, memory_order_relaxed)) {
             result.status = MINI_STOPPED;
-            break;
+            return result;
         }
         if (engine->pending != LLAMA_TOKEN_NULL && !decode(engine, &engine->pending, 1, true)) {
             goto decoding_failed;
@@ -698,15 +695,14 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
         engine->pending = LLAMA_TOKEN_NULL;
         if (atomic_load_explicit(cancel, memory_order_relaxed)) {
             result.status = MINI_STOPPED;
-            break;
+            return result;
         }
         const llama_token token = sample(engine, &rng);
         if (token == LLAMA_TOKEN_NULL) {
             goto decoding_failed;
         }
         if (llama_vocab_is_eog(engine->vocab, token)) {
-            result.status = MINI_DONE;
-            break;
+            return result;
         }
         // The final sampled token can be decoded with the next user turn.
         engine->pending = token;
@@ -732,7 +728,6 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
         if (bytes < 0) {
             piece = malloc((size_t)-bytes);
             if (!piece) {
-                result.status = MINI_ERROR;
                 result.error = "Insufficient memory to display the response.";
                 return result;
             }
@@ -743,11 +738,11 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
             free(piece);
         }
     }
+    result.status = MINI_LIMIT;
     return result;
 
 decoding_failed:
     mini_reset(engine);
-    result.status = MINI_ERROR;
     result.context_reset = true;
     result.error = "The model failed while generating the response.";
     return result;

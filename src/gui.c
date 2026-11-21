@@ -36,8 +36,7 @@ typedef struct {
     GMutex lock;
     GCond request;
     atomic_bool cancel;
-    atomic_bool shutdown;
-    bool closing;
+    atomic_bool closing;
     char *question;
     bool reset_requested;
     guint update_id;
@@ -92,8 +91,8 @@ static gboolean show_resources(gpointer data)
     char label[48];
     FILE *statm = fopen("/proc/self/statm", "r");
     if (statm) {
-        unsigned long mapped_pages, resident_pages;
-        if (gui->page_size > 0 && fscanf(statm, "%lu %lu", &mapped_pages, &resident_pages) == 2) {
+        unsigned long resident_pages;
+        if (gui->page_size > 0 && fscanf(statm, "%*s %lu", &resident_pages) == 1) {
             const double mib = (double)resident_pages * (double)gui->page_size / (1024.0 * 1024.0);
             g_snprintf(label, sizeof(label), "RAM %.0f MiB", mib);
             gtk_label_set_text(gui->ram, label);
@@ -220,7 +219,7 @@ static gboolean apply_update(gpointer data)
 // Producers hold lock so there is at most one queued GTK wakeup.
 static void queue_update(Gui *gui)
 {
-    if (!gui->closing && !gui->update_id) {
+    if (!atomic_load_explicit(&gui->closing, memory_order_relaxed) && !gui->update_id) {
         gui->update_id = g_idle_add_full(G_PRIORITY_DEFAULT, apply_update, gui, NULL);
     }
 }
@@ -277,7 +276,7 @@ static gpointer run_worker(gpointer data)
 {
     Gui *gui = data;
     const char *error;
-    MiniEngine *engine = mini_open(gui->options, &gui->shutdown, &error);
+    MiniEngine *engine = mini_open(gui->options, &gui->closing, &error);
     g_mutex_lock(&gui->lock);
     gui->worker_phase = engine ? READY : LOAD_ERROR;
     gui->result.error = engine ? NULL : error;
@@ -288,7 +287,7 @@ static gpointer run_worker(gpointer data)
     }
 
     Stream stream = { .gui = gui, .bytes = g_string_new(NULL) };
-    while (!gui->closing) {
+    while (!atomic_load_explicit(&gui->closing, memory_order_relaxed)) {
         if (!gui->question) {
             g_cond_wait(&gui->request, &gui->lock);
             continue;
@@ -381,8 +380,7 @@ static void close_window(GtkWidget *window, gpointer data)
     (void)window;
     Gui *gui = data;
     g_mutex_lock(&gui->lock);
-    gui->closing = true;
-    atomic_store_explicit(&gui->shutdown, true, memory_order_relaxed);
+    atomic_store_explicit(&gui->closing, true, memory_order_relaxed);
     atomic_store_explicit(&gui->cancel, true, memory_order_relaxed);
     g_cond_signal(&gui->request);
     g_mutex_unlock(&gui->lock);
@@ -400,7 +398,7 @@ int mini_gui(const MiniOptions *options)
     g_mutex_init(&gui.lock);
     g_cond_init(&gui.request);
     atomic_init(&gui.cancel, false);
-    atomic_init(&gui.shutdown, false);
+    atomic_init(&gui.closing, false);
 
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), "Mini Inference");
