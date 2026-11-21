@@ -68,7 +68,17 @@ to three workers by default. Use `--threads N` to tune the thread count.
   --prompt 'Write a detailed science fiction story about an explorer visiting Mars. Develop the characters, explore the landscape, and include dialogue. Write at least 1000 words.'
 ```
 
-On the i7-1195G7, median throughput rose from **49.00 to 51.94 tok/s
+For repeated measurements, run `python3 tools/bench_decode.py build-gtk-verified/mini-inference`
+from the repository root. Add `--reference /path/to/previous/mini-inference` to
+alternate the binaries and verify their output. Use `--prompt` and `--seed` to
+measure a particular conversation starter with sampling.
+
+On the i7-1195G7, five completed pairs of 384-token runs with the command
+above produced identical text. Median throughput rose from **51.92 to
+53.79 tok/s (+3.6%)** against commit `cd4a218`. The ranges were 51.59–53.16
+and 53.60–54.71 tok/s. Median time to first token went from 0.36 to 0.37 s.
+
+In the preceding comparison, median throughput rose from **49.00 to 51.94 tok/s
 (+6.0%)**. The first token arrived in 0.36 s, down from 0.41 s. Five
 interleaved runs per version used the command above and the same PQ2_0
 GGUF, system prompt, and 4,096-token context. The reference used the kernels
@@ -90,6 +100,17 @@ QKV projection. The IK R8 layout uses 34 bytes. The runtime packing retains
 the original ternary values and FP16 scales.
 
 ## Optimization record
+
+The compact kernel prefetches eight cache lines ahead. The four-worker Linux
+x86-64 decode path publishes each worker's barrier arrival on a separate cache
+line. Experiments also covered larger tiles, three-trit lookup tables, GFNI
+sign correction, shared activation tables and multiple prefetch distances.
+The three-trit layout reached 50.72 tok/s versus 52.06 for its reference.
+
+The PQ2 projections occupy 436.6 MB in their active layouts, counting the
+tied output once. Reading that volume per token at 100 tok/s would require
+43.7 GB/s. A separate four-core sequential read of a 436.6 MB buffer reached
+31.4–32.9 GB/s over six trials on this machine.
 
 The latest exploratory runs used four workers and generations of 192 to 384
 tokens on the i7-1195G7.

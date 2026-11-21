@@ -152,13 +152,14 @@ static TERNARY_SIMD void prepare_lookup(const block_q8_K128 *activation, Ternary
 }
 
 static TERNARY_SIMD void block_dot(const TernaryWeights *weights, const TernaryLookup *tables,
-                                  __m512i *sum_low, __m512i *sum_high)
+                                  const uint8_t *read_ahead, __m512i *sum_low, __m512i *sum_high)
 {
     const __m512i zero = _mm512_setzero_si512();
     const uint64_t low_lanes = UINT64_C(0x00ff00ff00ff00ff);
     __m512i sums[2] = { zero, zero };
     // An exact sum of 128 int8 activations weighted by trits fits in int16.
     for (int group = 0; group < TERNARY_GROUPS; ++group) {
+        _mm_prefetch((const char *)(read_ahead + group * TERNARY_ROWS), _MM_HINT_T2);
         const __m512i code = _mm512_loadu_si512(weights->codes[group]);
         const TernaryLookup *table = &tables[group];
         const __m512i low = _mm512_permutex2var_epi8(table->low[0], code, table->low[1]);
@@ -195,8 +196,12 @@ static TERNARY_SIMD void matvec(const struct ggml_tensor *weights, const block_q
         __m512 out[4] = {0};
         for (int ib = 0; ib < blocks; ++ib) {
             const TernaryWeights *block = &packed[tile * blocks + ib];
+            // Stream eight cache lines ahead. Keep the last hint inside this worker's slice.
+            const size_t offset = (tile * blocks + ib) * sizeof(*packed) + offsetof(TernaryWeights, codes);
+            const bool last_block = tile + 1 == end && ib + 1 == blocks;
+            const uint8_t *read_ahead = (const uint8_t *)packed + offset + (last_block ? 0 : 8 * TERNARY_ROWS);
             __m512i low, high;
-            block_dot(block, lookup[ib], &low, &high);
+            block_dot(block, lookup[ib], read_ahead, &low, &high);
             // Undo the lane interleave from unpacklo/unpackhi.
             const __m512i dot01 = _mm512_permutex2var_epi64(low, _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11), high);
             const __m512i dot23 = _mm512_permutex2var_epi64(low, _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15), high);

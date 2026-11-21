@@ -26,7 +26,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ggml_cpu_sourc
 
 file(READ "${ggml_cpu_source}" ggml_code)
 mini_ik_replace(ggml_code [=[#include "ggml-quants.h"]=] [=[#include "ggml-quants.h"
-#include "ik_ternary.h"]=])
+#include "ik_ternary.h"
+#include "ik_barrier.h"]=])
 mini_ik_replace(ggml_code [=[    [GGML_TYPE_PQ2_0_R8] = {]=] [=[
     [MINI_TYPE_PQ2_COMPACT] = {
         .type_name     = "pq2_compact",
@@ -75,7 +76,23 @@ mini_ik_replace(ggml_code [=[
 struct ggml_compute_state_shared {
 ]=] [=[
 struct ggml_compute_state_shared {
+#ifdef MINI_IK_DECODE_BARRIER
+    MiniWorkerArrival arrival[4];
+#endif
     struct ggml_compute_state_shared * attention;
+]=])
+mini_ik_replace(ggml_code [=[
+    #pragma omp barrier
+}
+]=] [=[
+#ifdef MINI_IK_DECODE_BARRIER
+    if (shared->n_batch == 1 && shared->n_threads == 4 && shared->cplan && shared->cplan->n_cpu_affinity >= 4) {
+        mini_decode_barrier(shared->arrival, omp_get_thread_num());
+        return;
+    }
+#endif
+    #pragma omp barrier
+}
 ]=])
 mini_ik_replace(ggml_code [=[
     const bool use_iqk_fa = dst->op_params[4] != GGML_FLASH_ATTN_EXT_IQK_DISABLED;
