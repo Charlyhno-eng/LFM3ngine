@@ -9,6 +9,71 @@
 
 enum { TRANSCRIPT_CHARS = 65536 };
 
+static const char chat_css[] =
+    "window.mini-chat, .mini-chat headerbar {"
+    "  background-color: #101010;"
+    "  background-image: none;"
+    "}"
+    "window.mini-chat.translucent, .mini-chat.translucent headerbar {"
+    "  background-color: rgba(0, 0, 0, 0.80);"
+    "}"
+    ".mini-chat headerbar {"
+    "  min-height: 44px;"
+    "  padding: 0 14px;"
+    "  color: #f1f2f4;"
+    "  border: none;"
+    "  border-bottom: 1px solid rgba(255, 255, 255, 0.12);"
+    "  box-shadow: none;"
+    "  text-shadow: none;"
+    "}"
+    ".mini-chat headerbar .title { font-weight: 600; }"
+    ".mini-chat scrolledwindow, .mini-chat textview, .mini-chat textview text {"
+    "  background: transparent;"
+    "  color: #f1f2f4;"
+    "}"
+    ".mini-chat textview { font-size: 1.12em; }"
+    ".mini-chat .composer {"
+    "  padding: 5px;"
+    "  background: rgba(255, 255, 255, 0.08);"
+    "  border: 1px solid rgba(255, 255, 255, 0.16);"
+    "  border-radius: 12px;"
+    "}"
+    ".mini-chat .composer entry {"
+    "  min-height: 34px;"
+    "  padding: 0 10px;"
+    "  background: transparent;"
+    "  color: #f1f2f4;"
+    "  caret-color: #f1f2f4;"
+    "  border: 1px solid transparent;"
+    "  border-radius: 7px;"
+    "  box-shadow: none;"
+    "}"
+    ".mini-chat .composer entry:focus { border-color: rgba(255, 255, 255, 0.28); }"
+    ".mini-chat .composer entry placeholder { color: #c0c2c6; }"
+    ".mini-chat entry selection, .mini-chat textview text selection {"
+    "  background-color: #d5e1ee;"
+    "  color: #12151a;"
+    "}"
+    ".mini-chat button.chat-action {"
+    "  min-height: 34px;"
+    "  padding: 0 12px;"
+    "  background: transparent;"
+    "  color: #f1f2f4;"
+    "  border: none;"
+    "  border-radius: 7px;"
+    "  box-shadow: none;"
+    "  text-shadow: none;"
+    "}"
+    ".mini-chat button.chat-action:hover { background-color: rgba(255, 255, 255, 0.12); }"
+    ".mini-chat button.chat-action:active { background-color: rgba(255, 255, 255, 0.20); }"
+    ".mini-chat button.chat-action:focus { outline: 1px solid #a7b7c9; outline-offset: -3px; }"
+    ".mini-chat button.chat-action:disabled { color: #a3a5a9; }"
+    ".mini-chat button.chat-action.send { background-color: #e9edf2; color: #12151a; font-weight: 600; }"
+    ".mini-chat button.chat-action.send:hover { background-color: #ffffff; }"
+    ".mini-chat button.chat-action.send:active { background-color: #c7cfd9; }"
+    ".mini-chat button.chat-action.send:disabled { background-color: rgba(255, 255, 255, 0.10); color: #a3a5a9; }"
+    ".mini-chat .chat-footer { color: #c0c2c6; font-size: 0.9em; }";
+
 typedef enum { LOADING, READY, GENERATING, LOAD_ERROR } Phase;
 
 typedef struct {
@@ -60,6 +125,7 @@ static void refresh_controls(Gui *gui)
     gtk_widget_set_sensitive(gui->clear, ready && gtk_text_buffer_get_char_count(gui->buffer) > 0);
     const char *draft = skip_whitespace(gtk_entry_get_text(gui->entry));
     gtk_widget_set_sensitive(gui->send, gui->phase != LOAD_ERROR && !gui->queued_question && *draft);
+    gtk_widget_set_visible(gui->stop, running);
     gtk_widget_set_sensitive(gui->stop, running && !gui->stopping);
 }
 
@@ -387,6 +453,16 @@ static void close_window(GtkWidget *window, gpointer data)
     gtk_main_quit();
 }
 
+static void update_translucency(GdkScreen *screen, GtkWidget *window)
+{
+    GtkStyleContext *style = gtk_widget_get_style_context(window);
+    if (gdk_screen_get_rgba_visual(screen) && gdk_screen_is_composited(screen)) {
+        gtk_style_context_add_class(style, "translucent");
+    } else {
+        gtk_style_context_remove_class(style, "translucent");
+    }
+}
+
 int mini_gui(const MiniOptions *options)
 {
     if (!gtk_init_check(NULL, NULL)) {
@@ -402,24 +478,34 @@ int mini_gui(const MiniOptions *options)
 
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), "Mini Inference");
-    gtk_window_set_default_size(GTK_WINDOW(window), 680, 480);
+    gtk_window_set_default_size(GTK_WINDOW(window), 800, 560);
     g_signal_connect(window, "destroy", G_CALLBACK(close_window), &gui);
+
+    GdkScreen *screen = gtk_widget_get_screen(window);
+    GtkCssProvider *css = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css, chat_css, -1, NULL);
+    gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    gtk_style_context_add_class(gtk_widget_get_style_context(window), "mini-chat");
+    g_object_set(gtk_widget_get_settings(window), "gtk-application-prefer-dark-theme", TRUE, NULL);
+    gtk_widget_set_visual(window, gdk_screen_get_rgba_visual(screen));
+    update_translucency(screen, window);
+    g_signal_connect_object(screen, "composited-changed", G_CALLBACK(update_translucency), window, 0);
 
     GtkWidget *header = gtk_header_bar_new();
     gtk_header_bar_set_title(GTK_HEADER_BAR(header), "Mini Inference");
-    gtk_header_bar_set_subtitle(GTK_HEADER_BAR(header), "Bonsai 2 · 2B · Local");
+    gtk_header_bar_set_has_subtitle(GTK_HEADER_BAR(header), false);
     gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header), true);
     gui.clear = gtk_button_new_with_label("New chat");
+    gtk_style_context_add_class(gtk_widget_get_style_context(gui.clear), "chat-action");
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), gui.clear);
     gtk_window_set_titlebar(GTK_WINDOW(window), header);
 
-    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_container_set_border_width(GTK_CONTAINER(body), 12);
+    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(body), 16);
     gtk_container_add(GTK_CONTAINER(window), body);
 
     GtkWidget *scroller = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroller), GTK_SHADOW_IN);
     gui.scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroller));
     gtk_box_pack_start(GTK_BOX(body), scroller, true, true, 0);
 
@@ -427,30 +513,38 @@ int mini_gui(const MiniOptions *options)
     gtk_text_view_set_editable(gui.transcript, false);
     gtk_text_view_set_cursor_visible(gui.transcript, false);
     gtk_text_view_set_wrap_mode(gui.transcript, GTK_WRAP_WORD_CHAR);
-    gtk_text_view_set_left_margin(gui.transcript, 16);
-    gtk_text_view_set_right_margin(gui.transcript, 16);
-    gtk_text_view_set_top_margin(gui.transcript, 14);
-    gtk_text_view_set_bottom_margin(gui.transcript, 14);
+    gtk_text_view_set_left_margin(gui.transcript, 12);
+    gtk_text_view_set_right_margin(gui.transcript, 12);
+    gtk_text_view_set_top_margin(gui.transcript, 8);
+    gtk_text_view_set_bottom_margin(gui.transcript, 8);
     gtk_text_view_set_pixels_inside_wrap(gui.transcript, 3);
+    gtk_text_view_set_pixels_below_lines(gui.transcript, 3);
     gtk_container_add(GTK_CONTAINER(scroller), GTK_WIDGET(gui.transcript));
     gui.buffer = gtk_text_view_get_buffer(gui.transcript);
-    gtk_text_buffer_create_tag(gui.buffer, "speaker", "weight", PANGO_WEIGHT_BOLD, NULL);
+    gtk_text_buffer_create_tag(gui.buffer, "speaker", "weight", PANGO_WEIGHT_SEMIBOLD,
+                               "scale", 0.88, "foreground", "#c3d1e2", NULL);
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(gui.buffer, &end);
     gui.bottom = gtk_text_buffer_create_mark(gui.buffer, NULL, &end, false);
 
-    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    gtk_style_context_add_class(gtk_widget_get_style_context(actions), "composer");
     gtk_box_pack_start(GTK_BOX(body), actions, false, false, 0);
     gui.entry = GTK_ENTRY(gtk_entry_new());
     gtk_entry_set_placeholder_text(gui.entry, "Enter your question…");
+    atk_object_set_name(gtk_widget_get_accessible(GTK_WIDGET(gui.entry)), "Your question");
     gtk_box_pack_start(GTK_BOX(actions), GTK_WIDGET(gui.entry), true, true, 0);
     gui.send = gtk_button_new_with_label("Send");
-    gtk_style_context_add_class(gtk_widget_get_style_context(gui.send), "suggested-action");
+    gtk_style_context_add_class(gtk_widget_get_style_context(gui.send), "chat-action");
+    gtk_style_context_add_class(gtk_widget_get_style_context(gui.send), "send");
     gui.stop = gtk_button_new_with_label("Stop");
+    gtk_style_context_add_class(gtk_widget_get_style_context(gui.stop), "chat-action");
+    gtk_widget_set_no_show_all(gui.stop, true);
     gtk_box_pack_end(GTK_BOX(actions), gui.send, false, false, 0);
     gtk_box_pack_end(GTK_BOX(actions), gui.stop, false, false, 0);
 
-    GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+    gtk_style_context_add_class(gtk_widget_get_style_context(footer), "chat-footer");
     gtk_box_pack_start(GTK_BOX(body), footer, false, false, 0);
     gui.status = GTK_LABEL(gtk_label_new("Loading model…"));
     gtk_label_set_xalign(gui.status, 0);
@@ -488,5 +582,7 @@ int mini_gui(const MiniOptions *options)
     g_string_free(gui.incoming, true);
     g_cond_clear(&gui.request);
     g_mutex_clear(&gui.lock);
+    gtk_style_context_remove_provider_for_screen(screen, GTK_STYLE_PROVIDER(css));
+    g_object_unref(css);
     return gui.phase == LOAD_ERROR ? 1 : 0;
 }
