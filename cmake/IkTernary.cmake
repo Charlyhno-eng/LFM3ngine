@@ -39,6 +39,40 @@ mini_ik_replace(ggml_code [=[    [GGML_TYPE_PQ2_0_R8] = {]=] [=[
     },
     [GGML_TYPE_PQ2_0_R8] = {]=])
 mini_ik_replace(ggml_code [=[
+    if (src1->type != vec_dot_type) {
+        char * wdata = params->wdata;
+
+#if IK_PRINT_TIMING
+]=] [=[
+#ifdef MINI_TERNARY_WORK_SHARING
+    const bool share_tiles = type == MINI_TYPE_PQ2_COMPACT && src1->type == GGML_TYPE_F32 &&
+                             nth > 1 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne01 <= INT_MAX;
+#endif
+    if (src1->type != vec_dot_type) {
+        char * wdata = params->wdata;
+
+#if IK_PRINT_TIMING
+]=])
+mini_ik_replace(ggml_code [=[
+        ggml_barrier(params->shared);
+
+#if IK_PRINT_TIMING
+        int64_t t2 = ggml_time_us();
+        if (ith == 0) printf("quantize(%s): %d us\n", dst->name, (int)(t2 - t1));
+]=] [=[
+#ifdef MINI_TERNARY_WORK_SHARING
+        // Publish the tile counter alongside the quantized activation.
+        if (share_tiles && ith == 0) {
+            atomic_store_explicit(&params->shared->current_chunk, 0, memory_order_relaxed);
+        }
+#endif
+        ggml_barrier(params->shared);
+
+#if IK_PRINT_TIMING
+        int64_t t2 = ggml_time_us();
+        if (ith == 0) printf("quantize(%s): %d us\n", dst->name, (int)(t2 - t1));
+]=])
+mini_ik_replace(ggml_code [=[
     const void * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
 
     if (src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
@@ -47,17 +81,21 @@ mini_ik_replace(ggml_code [=[
 
     if (type == MINI_TYPE_PQ2_COMPACT) {
         GGML_ASSERT(dst->type == GGML_TYPE_F32 && ne02 == 1 && ne03 == 1);
+#ifdef MINI_TERNARY_WORK_SHARING
+        if (share_tiles) {
+            mini_ternary_matvec_shared(src0, wdata, dst->data, &params->shared->current_chunk);
+            return node_n;
+        }
+#endif
         const bool quantized = src1->type == vec_dot_type;
         const size_t row_size = quantized ? nb11 : ggml_row_size(vec_dot_type, ne10);
         const size_t plane_size = quantized ? nb12 : row_size * ne11;
         const size_t volume_size = quantized ? nb13 : plane_size * ne12;
         for (int64_t i3 = 0; i3 < ne13; ++i3) {
             for (int64_t i2 = 0; i2 < ne12; ++i2) {
-                for (int64_t i1 = 0; i1 < ne11; ++i1) {
-                    const char *activation = (const char *)wdata + i3*volume_size + i2*plane_size + i1*row_size;
-                    float *output = (float *)((char *)dst->data + i3*nb3 + i2*nb2 + i1*nb1);
-                    mini_ternary_matvec(src0, activation, output, ith, nth);
-                }
+                const char *activation = (const char *)wdata + i3*volume_size + i2*plane_size;
+                char *output = (char *)dst->data + i3*nb3 + i2*nb2;
+                mini_ternary_matmul(src0, activation, row_size, output, nb1, ne11, ith, nth);
             }
         }
         return node_n;

@@ -13,6 +13,7 @@
 
 enum {
     TERNARY_ROWS = 64,
+    TERNARY_BATCH = 2,
     TRITS_PER_CODE = 5,
     TERNARY_GROUPS = (MINI_TERNARY_BLOCK + TRITS_PER_CODE - 1) / TRITS_PER_CODE,
     ENCODE_BITS = 2 * TRITS_PER_CODE,
@@ -151,58 +152,63 @@ static TERNARY_SIMD void prepare_lookup(const block_q8_K128 *activation, Ternary
     }
 }
 
-static TERNARY_SIMD void block_dot(const TernaryWeights *weights, const TernaryLookup *tables,
-                                  const uint8_t *read_ahead, __m512i *sum_low, __m512i *sum_high)
+// The callers supply a constant batch size so the compiler can specialize
+// the single-token path and reuse each weight load in the multi-token path.
+static TERNARY_SIMD inline __attribute__((always_inline))
+void block_dot(const TernaryWeights *weights, const uint8_t *read_ahead,
+               int count, TernaryLookup tables[][TERNARY_GROUPS], __m512i sums[][2])
 {
     const __m512i zero = _mm512_setzero_si512();
     const uint64_t low_lanes = UINT64_C(0x00ff00ff00ff00ff);
-    __m512i sums[2] = { zero, zero };
+    for (int token = 0; token < count; ++token) {
+        sums[token][0] = zero;
+        sums[token][1] = zero;
+    }
     // An exact sum of 128 int8 activations weighted by trits fits in int16.
     for (int group = 0; group < TERNARY_GROUPS; ++group) {
         _mm_prefetch((const char *)(read_ahead + group * TERNARY_ROWS), _MM_HINT_T2);
         const __m512i code = _mm512_loadu_si512(weights->codes[group]);
-        const TernaryLookup *table = &tables[group];
-        const __m512i low = _mm512_permutex2var_epi8(table->low[0], code, table->low[1]);
-        const __m512i high = _mm512_permutex2var_epi8(table->high[0], code, table->high[1]);
         const uint64_t negative = _mm512_movepi8_mask(code);
-        const __m512i a = _mm512_unpacklo_epi8(low, high);
-        const __m512i b = _mm512_unpackhi_epi8(low, high);
-        const __m512i signed_a = _mm512_mask_sub_epi16(a, _pext_u64(negative, low_lanes), zero, a);
-        const __m512i signed_b = _mm512_mask_sub_epi16(b, _pext_u64(negative, ~low_lanes), zero, b);
-        sums[0] = _mm512_add_epi16(sums[0], signed_a);
-        sums[1] = _mm512_add_epi16(sums[1], signed_b);
+        const __mmask32 negative_a = _pext_u64(negative, low_lanes);
+        const __mmask32 negative_b = _pext_u64(negative, ~low_lanes);
+        for (int token = 0; token < count; ++token) {
+            const TernaryLookup *table = &tables[token][group];
+            const __m512i low = _mm512_permutex2var_epi8(table->low[0], code, table->low[1]);
+            const __m512i high = _mm512_permutex2var_epi8(table->high[0], code, table->high[1]);
+            const __m512i a = _mm512_unpacklo_epi8(low, high);
+            const __m512i b = _mm512_unpackhi_epi8(low, high);
+            const __m512i signed_a = _mm512_mask_sub_epi16(a, negative_a, zero, a);
+            const __m512i signed_b = _mm512_mask_sub_epi16(b, negative_b, zero, b);
+            sums[token][0] = _mm512_add_epi16(sums[token][0], signed_a);
+            sums[token][1] = _mm512_add_epi16(sums[token][1], signed_b);
+        }
     }
-    *sum_low = sums[0];
-    *sum_high = sums[1];
 }
 
-static TERNARY_SIMD void matvec(const struct ggml_tensor *weights, const block_q8_K128 *activation,
-                              float *output, int worker, int workers)
+static TERNARY_SIMD inline __attribute__((always_inline))
+void matmul_tile(const struct ggml_tensor *weights, const block_q8_K128 *const activation[],
+                 char *output, size_t output_stride, size_t tile, size_t prefetch_end,
+                 int blocks, int count, TernaryLookup lookup[blocks][count][TERNARY_GROUPS])
 {
-    const size_t tiles = (size_t)weights->ne[1] / TERNARY_ROWS;
-    const size_t begin = tiles * worker / workers;
-    const size_t end = tiles * (worker + 1) / workers;
-    if (begin == end) {
-        return;
-    }
-    const int blocks = (int)weights->ne[0] / MINI_TERNARY_BLOCK;
-    TernaryLookup lookup[blocks][TERNARY_GROUPS];
-    for (int ib = 0; ib < blocks; ++ib) {
-        prepare_lookup(&activation[ib], lookup[ib]);
-    }
-
     const TernaryWeights *packed = weights->data;
-    for (size_t tile = begin; tile < end; ++tile) {
-        __m512 out[4] = {0};
-        for (int ib = 0; ib < blocks; ++ib) {
-            const TernaryWeights *block = &packed[tile * blocks + ib];
-            // Stream eight cache lines ahead. Keep the last hint inside this worker's slice.
-            const size_t offset = (tile * blocks + ib) * sizeof(*packed) + offsetof(TernaryWeights, codes);
-            const bool last_block = tile + 1 == end && ib + 1 == blocks;
-            const uint8_t *read_ahead = (const uint8_t *)packed + offset + (last_block ? 0 : 8 * TERNARY_ROWS);
-            __m512i low, high;
-            block_dot(block, lookup[ib], read_ahead, &low, &high);
+    __m512 out[TERNARY_BATCH][4];
+    for (int token = 0; token < count; ++token) {
+        for (int i = 0; i < 4; ++i) {
+            out[token][i] = _mm512_setzero_ps();
+        }
+    }
+    for (int ib = 0; ib < blocks; ++ib) {
+        const TernaryWeights *block = &packed[tile * blocks + ib];
+        // Stream eight cache lines ahead without prefetching past the range.
+        const size_t offset = (tile * blocks + ib) * sizeof(*packed) + offsetof(TernaryWeights, codes);
+        const bool last_block = tile + 1 == prefetch_end && ib + 1 == blocks;
+        const uint8_t *read_ahead = (const uint8_t *)packed + offset + (last_block ? 0 : 8 * TERNARY_ROWS);
+        __m512i sums[TERNARY_BATCH][2];
+        block_dot(block, read_ahead, count, lookup[ib], sums);
+
+        for (int token = 0; token < count; ++token) {
             // Undo the lane interleave from unpacklo/unpackhi.
+            const __m512i low = sums[token][0], high = sums[token][1];
             const __m512i dot01 = _mm512_permutex2var_epi64(low, _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11), high);
             const __m512i dot23 = _mm512_permutex2var_epi64(low, _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15), high);
             const __m512i dot[4] = {
@@ -212,23 +218,93 @@ static TERNARY_SIMD void matvec(const struct ggml_tensor *weights, const block_q
                 _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(dot23, 1))
             };
             // Match IK's accumulation order and one rounded FMA per block.
-            const __m512 scale_y = _mm512_set1_ps(activation[ib].d);
+            const __m512 scale_y = _mm512_set1_ps(activation[token][ib].d);
             for (int i = 0; i < 4; ++i) {
                 const __m256i scale_half = _mm256_loadu_si256((const __m256i *)(block->scales + 16 * i));
                 const __m512 scale = _mm512_mul_ps(_mm512_cvtph_ps(scale_half), scale_y);
-                out[i] = _mm512_fmadd_ps(scale, _mm512_cvtepi32_ps(dot[i]), out[i]);
+                out[token][i] = _mm512_fmadd_ps(scale, _mm512_cvtepi32_ps(dot[i]), out[token][i]);
             }
         }
+    }
+    for (int token = 0; token < count; ++token) {
+        float *row = (float *)(output + token * output_stride);
         for (int i = 0; i < 4; ++i) {
-            _mm512_storeu_ps(output + tile * TERNARY_ROWS + 16 * i, out[i]);
+            _mm512_storeu_ps(row + tile * TERNARY_ROWS + 16 * i, out[token][i]);
         }
     }
 }
 
-void mini_ternary_matvec(const struct ggml_tensor *weights, const void *activation,
-                         float *output, int worker, int workers)
+static TERNARY_SIMD inline __attribute__((always_inline))
+void matmul_tile_range(const struct ggml_tensor *weights, const char *input, size_t input_stride,
+                       char *output, size_t output_stride, size_t begin, size_t end, int count)
 {
-    matvec(weights, activation, output, worker, workers);
+    const int blocks = (int)weights->ne[0] / MINI_TERNARY_BLOCK;
+    const block_q8_K128 *activation[TERNARY_BATCH];
+    TernaryLookup lookup[blocks][count][TERNARY_GROUPS];
+    for (int token = 0; token < count; ++token) {
+        activation[token] = (const block_q8_K128 *)(input + token * input_stride);
+    }
+    for (int ib = 0; ib < blocks; ++ib) {
+        for (int token = 0; token < count; ++token) {
+            prepare_lookup(&activation[token][ib], lookup[ib][token]);
+        }
+    }
+
+    for (size_t tile = begin; tile < end; ++tile) {
+        matmul_tile(weights, activation, output, output_stride, tile, end, blocks, count, lookup);
+    }
+}
+
+#ifdef MINI_TERNARY_WORK_SHARING
+TERNARY_SIMD void mini_ternary_matvec_shared(const struct ggml_tensor *weights, const void *input,
+                                           float *output, atomic_int *next_tile)
+{
+    const int blocks = (int)weights->ne[0] / MINI_TERNARY_BLOCK;
+    const int tiles = (int)(weights->ne[1] / TERNARY_ROWS);
+    const block_q8_K128 *activation[] = {input};
+    TernaryLookup lookup[blocks][1][TERNARY_GROUPS];
+    for (int ib = 0; ib < blocks; ++ib) {
+        prepare_lookup(&activation[0][ib], lookup[ib][0]);
+    }
+
+    // Each worker claims a tile only when it is ready to compute it.
+    for (int tile = atomic_fetch_add_explicit(next_tile, 1, memory_order_relaxed);
+         tile < tiles;
+         tile = atomic_fetch_add_explicit(next_tile, 1, memory_order_relaxed)) {
+        matmul_tile(weights, activation, (char *)output, 0, (size_t)tile, (size_t)tiles,
+                    blocks, 1, lookup);
+    }
+}
+#endif
+
+// Keep the decode kernel separate from the larger paired prefill kernel.
+static TERNARY_SIMD __attribute__((noinline))
+void matvec_tile_range(const struct ggml_tensor *weights, const char *input, char *output,
+                       size_t begin, size_t end)
+{
+    matmul_tile_range(weights, input, 0, output, 0, begin, end, 1);
+}
+
+TERNARY_SIMD void mini_ternary_matmul(const struct ggml_tensor *weights, const void *input,
+                                    size_t input_stride, void *output, size_t output_stride,
+                                    int64_t tokens, int worker, int workers)
+{
+    const size_t tiles = (size_t)weights->ne[1] / TERNARY_ROWS;
+    const size_t begin = tiles * worker / workers;
+    const size_t end = tiles * (worker + 1) / workers;
+    if (begin == end) {
+        return;
+    }
+
+    int64_t token = 0;
+    for (; tokens - token >= TERNARY_BATCH; token += TERNARY_BATCH) {
+        matmul_tile_range(weights, (const char *)input + token * input_stride, input_stride,
+                          (char *)output + token * output_stride, output_stride, begin, end, TERNARY_BATCH);
+    }
+    if (token < tokens) {
+        matvec_tile_range(weights, (const char *)input + token * input_stride,
+                          (char *)output + token * output_stride, begin, end);
+    }
 }
 
 #else
@@ -251,12 +327,16 @@ void mini_ternary_pack(const struct ggml_tensor *source, struct ggml_tensor *pac
     GGML_ABORT("unsupported ternary packing");
 }
 
-void mini_ternary_matvec(const struct ggml_tensor *weights, const void *activation,
-                         float *output, int worker, int workers)
+void mini_ternary_matmul(const struct ggml_tensor *weights, const void *input,
+                         size_t input_stride, void *output, size_t output_stride,
+                         int64_t tokens, int worker, int workers)
 {
     (void)weights;
-    (void)activation;
+    (void)input;
+    (void)input_stride;
     (void)output;
+    (void)output_stride;
+    (void)tokens;
     (void)worker;
     (void)workers;
     GGML_ABORT("unsupported ternary kernel");

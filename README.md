@@ -43,6 +43,17 @@ cmake --build build-cli-verified --target mini-inference --parallel 4
 If CMake reports that the project has moved, configure a fresh build
 directory with `-B`. The cache stores absolute paths.
 
+### CPU prompt lookup
+
+The IK backend automatically checks for repeated passages in both GTK and
+terminal conversations. This accelerates editing, copying and responses that reuse
+long passages from the conversation. When the latest five token IDs match
+an earlier passage, Bonsai evaluates the pending token and four candidate
+successors in one batch. The normal sampler selects each output token from
+the corresponding Bonsai logits. On a mismatch the engine restores the CPU
+checkpoint, replays the accepted inputs and continues with the selected token.
+The engine also allocates a token history and additional verification buffers.
+
 ## Response length
 
 The chat asks the model to develop explanations and respect the requested
@@ -101,6 +112,165 @@ the original ternary values and FP16 scales.
 
 ## Optimization record
 
+### Verifying multiple tokens per CPU pass
+
+On the i7-1195G7, alternating runs with four workers, a 4,096-token
+context and a 192-token limit gave the following median decode rates.
+All paired responses matched byte for byte.
+
+| Workload | Generated tokens | Pairs | Ordinary decode | Prompt lookup |
+| --- | ---: | ---: | ---: | ---: |
+| Repeat an English sentence, greedy | 139 | 3 | 25.34 tok/s | 52.43 tok/s |
+| Rename a variable in a supplied Python function, greedy | 53 | 2 | 25.94 tok/s | 39.59 tok/s |
+| Generate a Mars story, greedy | 192 | 2 | 25.61 tok/s | 25.19 tok/s |
+| Explain a Linux SSD read, greedy | 192 | 2 | 25.81 tok/s | 25.86 tok/s |
+| Repeat the same sentence, seed 2026 | 139 | 1 | 25.77 tok/s | 48.34 tok/s |
+
+To repeat the comparison, point `baseline` at a saved binary from before
+prompt lookup became the default and run it with its ordinary settings.
+
+```sh
+binary=build-gtk-verified/mini-inference
+baseline=/path/to/previous/mini-inference
+python3 tools/bench_decode.py "$binary" --reference "$baseline" \
+  --threads 4 --runs 3 --tokens 192 \
+  --prompt 'Repeat the following sentence exactly twenty times, one per line: The copper kettle whistles softly before the water starts to boil.'
+```
+
+An initial three-token matching rule attempted ten batches on the Linux
+explanation and had nine partial or complete rejections. The five-token
+rule avoids some of that replay cost. A separate diagnostic supplied
+recorded tokens as ideal candidates on the Mars story. Even with correct
+inputs, batched greedy evaluation first selected a different token after
+111 matching tokens. The full model verifies every proposal, but batching
+can change numerical results. These short paired tests measure output
+agreement on these prompts, not general model quality.
+
+### Small draft predictor for open-ended chat
+
+The experimental predictor used Bonsai's tokenizer on 8.0 MB of locally
+installed technical documentation (2,277,315 tokens). For suffixes one to
+three tokens long it stored the most frequent successor if it appeared at
+least four times and accounted for at least 70% of observations. The
+62,543-entry table occupied about 0.95 MiB. After a prompt-lookup miss it
+could propose one to four tokens from this external table. Bonsai verified
+the proposals with the same sampler and CPU checkpoint as prompt lookup.
+
+The i7-1195G7 ran two alternating pairs per prompt with four threads, a
+4,096-token context, greedy sampling and 128 generated tokens. Both builds
+used automatic prompt lookup. All three paired texts matched byte for byte.
+Counts below are per response, including proposals discarded after an
+earlier mismatch in the same batch.
+
+| Prompt | Baseline tok/s | With predictor tok/s | Proposed | Accepted | Batches needing replay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Explain the Linux page cache (English) | 25.34 | 23.12 | 18 | 3 | 10 of 13 |
+| Story about a baker discovering a compass (English) | 26.27 | 25.32 | 3 | 1 | 2 of 3 |
+| Protect tomatoes from the wind (French) | 26.34–58.05 | 24.67–30.02 | 7 | 1 | 2 of 3 |
+
+The English rows give medians. The French row gives individual-run ranges
+because throughput changed abruptly during its second pair. Two additional
+French pairs in the faster regime gave medians of 52.74 tok/s for the baseline
+and 51.69 tok/s for the predictor, with identical output. On the Linux
+prompt, the entire table lookup workload took about 1 ms per response.
+Checkpointing and batched verification took 0.78 s and restoring and
+replaying accepted inputs added 0.34–0.36 s. Only three extra tokens were
+accepted. The shipped decoder uses conversation lookup alone.
+
+For the next experiment, collect next-token predictions from Bonsai on
+representative French and English chats and train a draft predictor on
+those examples. Evaluate on separate conversations and record accepted
+tokens per batch, replay time and end-to-end throughput before shipping it.
+
+### CPU lookup-loop and RAM page-size trials
+
+On the i7-1195G7, each pair used the same local PQ2_0 GGUF, four workers,
+a 4,096-token context and alternating run order. The reference included
+the dynamic compact-projection scheduler described below. Generated text
+and token counts matched within every pair.
+
+| Trial | Prompt and runs per variant | Reference median | Trial median |
+| --- | --- | ---: | ---: |
+| Unroll the 26-group AVX-512 lookup loop by four | Greedy Mars story, 4 × 192 tokens | 25.15 tok/s | 25.51 tok/s |
+| Same unroll | Linux SSD read explanation, seed 2026, 3 × 384 tokens | 25.47 tok/s | 25.09 tok/s |
+| Extend transparent huge-page advice to glibc allocations | Greedy Mars story, 4 × 192 tokens | 25.52 tok/s | 25.36 tok/s |
+
+The unroll exposed independent lookups to the CPU. Its small gain on the
+short prompt reversed in all three longer pairs, so the original loop remains.
+For the memory trial, the same executable ran with and without
+`GLIBC_TUNABLES=glibc.malloc.hugetlb=1` on glibc 2.39. IK already requests
+transparent huge pages for large CPU buffers. In a separate 64-token run per
+setting, peak sampled anonymous huge-page coverage rose from 670 to 750 MiB.
+The broader setting gave no measured throughput benefit.
+
+The subsequent prompt-lookup trial above tests this idea with a CPU checkpoint.
+For an ARM deployment, benchmark the actual board before choosing a lookup
+layout. [T-MAC](https://github.com/microsoft/T-MAC) provides low-bit CPU
+kernels for comparison.
+
+### Decode scheduling under concurrent CPU load
+
+During a single-token decode, each worker takes the next 64-row tile of a
+compact projection as it becomes available. A preempted worker holds at
+most one tile. Workers prepare their lookup tables locally, and the existing
+activation barrier also publishes the tile counter.
+
+The final build and commit `8bc1226` used the same GGUF, four workers,
+a 4,096-token context, and the greedy Mars prompt above. Four alternating
+pairs per condition produced identical text.
+
+| Condition | Reference median and range | Final median and range |
+| --- | --- | --- |
+| No added CPU load, 192 generated tokens | 24.59 tok/s (24.10–25.06) | 25.71 tok/s (25.10–25.83), +4.6% |
+| Two busy loops pinned to logical CPUs 0 and 5, 128 generated tokens | 15.70 tok/s (15.38–16.01) | 16.99 tok/s (16.89–17.07), +8.2% |
+
+The two busy loops compete with decode workers on separate physical cores.
+In a three-run sweep under that load, grouping two or four tiles per claim
+gave lower medians than claiming one at a time. Applying dynamic scheduling
+to the separate R8 projections also helped under load, with an inconclusive
+21.62–30.63 tok/s range across three runs without added load. The final
+scheduler applies to compact projections.
+
+The final build matched all 480 full-vocabulary logit checksums across
+five prompts, in greedy mode and with seed 2026. A separate three-turn
+check covered context reuse and reset. In three additional pairs on the
+long prefill prompt, median time to the first token fell from 5.23 to
+4.88 s.
+
+### Paired prefill and kernel experiments
+
+The i7-1195G7 reference from commit `8bc1226` ran at 21.23–28.43 tok/s
+over three 384-token runs in an earlier session. A four-core sequential read of
+436.6 MB reached 21.05–21.65 GB/s. At 70 tok/s the current projections alone
+would require about 30.6 GB/s if every weight were read from RAM once for
+each token.
+
+| Experiment | Median decode throughput | Result |
+| --- | --- | --- |
+| Split each five-trit lookup value into two signed byte sums | 23.93 vs. 24.03 tok/s | Kept the original lookup. |
+| Four trits per byte with VNNI lookup preparation | 21.84 vs. 24.34 tok/s | Kept five trits per byte. |
+| Pack four adjacent 128-weight blocks together to keep their lookups in L1 | 24.23 vs. 24.05 tok/s | The ranges overlapped. |
+| Extract the sign masks in SIMD instead of using scalar bit extraction | 24.24 vs. 24.49 tok/s | Kept the original sign extraction. |
+
+Each comparison alternated three runs per executable, with the same model,
+4,096-token context, and greedy Mars prompt. Each pair generated identical
+text. These runs used 128 or 192 generated tokens. A separate 96-token
+thread sweep favored three workers for throughput in this session
+(25.47 vs. 24.20 tok/s at four workers), with the first token at 0.52 s
+instead of 0.45 s.
+
+The compact kernel now processes prompt tokens in pairs, sharing the loaded
+weight codes and their sign masks. Each token keeps its own lookup tables
+and accumulation order. Five alternating 192-token runs per build yielded
+24.24 tok/s for the reference and 24.28 tok/s with paired prefill, with
+overlapping ranges. Median time to first token on the Mars prompt went from
+0.53 to 0.50 s. On a prompt spanning several prefill batches, three
+alternating runs per build reduced the median from 5.32 to 5.04 s. The text
+was identical in both benchmarks. Across five prompts in greedy mode and
+with seed 2026, all 480 full-vocabulary logit checksums matched.
+
+### Earlier CPU measurements
+
 The compact kernel prefetches eight cache lines ahead. The four-worker Linux
 x86-64 decode path publishes each worker's barrier arrival on a separate cache
 line. Experiments also covered larger tiles, three-trit lookup tables, GFNI
@@ -112,7 +282,7 @@ tied output once. Reading that volume per token at 100 tok/s would require
 43.7 GB/s. A separate four-core sequential read of a 436.6 MB buffer reached
 31.4–32.9 GB/s over six trials on this machine.
 
-The latest exploratory runs used four workers and generations of 192 to 384
+These exploratory runs used four workers and generations of 192 to 384
 tokens on the i7-1195G7.
 
 | Experiment | Result | Decision |

@@ -27,7 +27,7 @@
 #define MINI_AVX2_LOGITS
 #endif
 
-enum { BATCH_SIZE = 64, SMALL_BATCH_SIZE = 32, FRAME_SIZE = 32, SYSTEM_SIZE = 64,
+enum { VERIFY_WIDTH = 5, MATCH_LENGTH = 5, BATCH_SIZE = 64, SMALL_BATCH_SIZE = 32, FRAME_SIZE = 32, SYSTEM_SIZE = 64,
        TOP_K = 20, PENALTY_WINDOW = 64 };
 
 static const char system_message[] =
@@ -57,6 +57,9 @@ struct MiniEngine {
     struct ggml_threadpool *pool;
 #endif
     llama_token *prompt;
+#ifdef MINI_IK
+    llama_token *history;
+#endif
     llama_token system[SYSTEM_SIZE];
     llama_token start[FRAME_SIZE];
     llama_token turn[FRAME_SIZE];
@@ -229,7 +232,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     int threads = options->threads;
 #ifdef MINI_IK
     context.flash_attn = true;
-    context.worst_case_tokens = 1; // Only one token needs logits in any batch.
+    context.worst_case_tokens = VERIFY_WIDTH;
     int32_t cpus[CPU_SETSIZE];
     int physical = 0;
     const int count = cpu_order(cpus, &physical);
@@ -287,6 +290,10 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     if (!engine->prompt) {
         goto failed;
     }
+#ifdef MINI_IK
+    engine->history = malloc(sizeof(*engine->history) * (size_t)engine->capacity);
+    if (!engine->history) goto failed;
+#endif
     engine->vocab_size = llama_vocab_n_tokens(engine->vocab);
     engine->greedy = options->greedy;
     if (!engine->greedy) {
@@ -311,6 +318,9 @@ void mini_close(MiniEngine *engine)
         return;
     }
     free(engine->recent_counts);
+#ifdef MINI_IK
+    free(engine->history);
+#endif
     free(engine->prompt);
     llama_free(engine->context);
 #ifndef MINI_IK
@@ -334,7 +344,9 @@ void mini_reset(MiniEngine *engine)
     engine->pending = LLAMA_TOKEN_NULL;
 }
 
-static bool decode(MiniEngine *engine, llama_token *tokens, int count, bool output)
+enum LogitRows { NO_LOGITS, LAST_LOGITS, ALL_LOGITS };
+
+static bool decode(MiniEngine *engine, llama_token *tokens, int count, enum LogitRows output)
 {
 #ifdef MINI_IK
     // IK consumes the four Qwen 3.5 M-RoPE sections directly. Prism expands
@@ -361,13 +373,76 @@ static bool decode(MiniEngine *engine, llama_token *tokens, int count, bool outp
         seq_counts[i] = 1;
         sequences[i] = &sequence;
     }
-    logits[count - 1] = output;
+    if (output == ALL_LOGITS) memset(logits, 1, (size_t)count);
+    logits[count - 1] = output != NO_LOGITS;
     if (llama_decode(engine->context, batch) != 0) {
         return false;
     }
+#ifdef MINI_IK
+    memcpy(engine->history + engine->position, tokens, sizeof(*tokens) * (size_t)count);
+#endif
     engine->position += count;
     return true;
 }
+
+#ifdef MINI_IK
+typedef struct {
+    llama_token input[VERIFY_WIDTH];
+    int base;
+    int count;
+    int consumed;
+} VerifyWindow;
+
+static bool begin_window(MiniEngine *engine, VerifyWindow *window)
+{
+    const int pos = engine->position;
+    if (pos < MATCH_LENGTH) return true;
+    // Only the committed prefix and its pending token belong to this turn.
+    // A previous rejected window may have left stale IDs beyond pos.
+    llama_token *history = engine->history;
+    history[pos] = engine->pending;
+    const int suffix = pos + 1 - MATCH_LENGTH;
+    // A match is usable when all four proposed successors are already known.
+    for (int i = suffix - (VERIFY_WIDTH - 1); i >= 0; --i) {
+        if (history[i] != history[suffix] ||
+            memcmp(history + i, history + suffix, MATCH_LENGTH * sizeof(*history)) != 0) {
+            continue;
+        }
+        window->input[0] = engine->pending;
+        memcpy(window->input + 1, history + i + MATCH_LENGTH,
+               (VERIFY_WIDTH - 1) * sizeof(*history));
+        const int mode = llama_spec_ckpt_init(engine->context, LLAMA_SPEC_CKPT_CPU, VERIFY_WIDTH);
+        if (mode != LLAMA_SPEC_CKPT_CPU || !llama_spec_ckpt_save(engine->context, 0)) {
+            llama_spec_ckpt_discard(engine->context);
+            return true;
+        }
+        window->base = pos;
+        window->count = VERIFY_WIDTH;
+        window->consumed = 0;
+        return decode(engine, window->input, window->count, ALL_LOGITS);
+    }
+    return true;
+}
+
+// Keep precisely the inputs whose output rows have already been sampled.
+static bool finish_window(MiniEngine *engine, VerifyWindow *window)
+{
+    if (!window->count) return true;
+    const bool rewind = window->consumed < window->count;
+    bool ok = true;
+    if (rewind) {
+        ok = llama_spec_ckpt_restore_ex(engine->context, 0, window->base, 0)
+                == LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED;
+        engine->position = window->base;
+    }
+    llama_spec_ckpt_discard(engine->context);
+    window->count = 0;
+    if (ok && rewind && window->consumed > 0) {
+        return decode(engine, window->input, window->consumed, NO_LOGITS);
+    }
+    return ok;
+}
+#endif
 
 static uint64_t random_seed(uint32_t seed)
 {
@@ -414,9 +489,9 @@ static llama_token next_logit_avx2(const float *logits, llama_token i, llama_tok
 }
 #endif
 
-static llama_token sample(MiniEngine *engine, uint64_t *rng)
+static llama_token sample(MiniEngine *engine, uint64_t *rng, int row)
 {
-    float *logits = llama_get_logits_ith(engine->context, -1);
+    float *logits = llama_get_logits_ith(engine->context, row);
     if (!logits) {
         return LLAMA_TOKEN_NULL;
     }
@@ -568,6 +643,9 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
                          MiniOutput output, void *data)
 {
     MiniResult result = {0};
+#ifdef MINI_IK
+    VerifyWindow window = {0};
+#endif
     const double started = now();
     if (atomic_load_explicit(cancel, memory_order_relaxed)) {
         result.status = MINI_STOPPED;
@@ -667,7 +745,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
         }
         const int left = prompt_end - i;
         const bool last = left <= engine->batch_size;
-        if (!decode(engine, prompt + i, last ? left : engine->batch_size, last)) {
+        if (!decode(engine, prompt + i, last ? left : engine->batch_size, last ? LAST_LOGITS : NO_LOGITS)) {
             goto decoding_failed;
         }
     }
@@ -685,22 +763,32 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     }
     double first_token = 0.0;
     while (result.stats.tokens < limit) {
-        if (atomic_load_explicit(cancel, memory_order_relaxed)) {
-            result.status = MINI_STOPPED;
-            return result;
-        }
-        if (engine->pending != LLAMA_TOKEN_NULL && !decode(engine, &engine->pending, 1, true)) {
+        if (atomic_load_explicit(cancel, memory_order_relaxed)) goto stopped;
+        int row = -1;
+#ifdef MINI_IK
+        if (!window.count && engine->pending != LLAMA_TOKEN_NULL &&
+            limit - result.stats.tokens >= VERIFY_WIDTH && !begin_window(engine, &window)) {
             goto decoding_failed;
         }
+        if (window.count) row = window.consumed;
+#endif
+        if (row < 0 && engine->pending != LLAMA_TOKEN_NULL) {
+            if (!decode(engine, &engine->pending, 1, LAST_LOGITS)) goto decoding_failed;
+            engine->pending = LLAMA_TOKEN_NULL;
+        }
+        if (atomic_load_explicit(cancel, memory_order_relaxed)) goto stopped;
+        const llama_token token = sample(engine, &rng, row);
+        if (token == LLAMA_TOKEN_NULL) goto decoding_failed;
+#ifdef MINI_IK
+        if (window.count) {
+            ++window.consumed;
+            if (window.consumed == window.count || token != window.input[window.consumed] ||
+                llama_vocab_is_eog(engine->vocab, token)) {
+                if (!finish_window(engine, &window)) goto decoding_failed;
+            }
+        }
+#endif
         engine->pending = LLAMA_TOKEN_NULL;
-        if (atomic_load_explicit(cancel, memory_order_relaxed)) {
-            result.status = MINI_STOPPED;
-            return result;
-        }
-        const llama_token token = sample(engine, &rng);
-        if (token == LLAMA_TOKEN_NULL) {
-            goto decoding_failed;
-        }
         if (llama_vocab_is_eog(engine->vocab, token)) {
             return result;
         }
@@ -728,6 +816,9 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
         if (bytes < 0) {
             piece = malloc((size_t)-bytes);
             if (!piece) {
+#ifdef MINI_IK
+                if (!finish_window(engine, &window)) goto decoding_failed;
+#endif
                 result.error = "Insufficient memory to display the response.";
                 return result;
             }
@@ -741,7 +832,17 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     result.status = MINI_LIMIT;
     return result;
 
+stopped:
+#ifdef MINI_IK
+    if (!finish_window(engine, &window)) goto decoding_failed;
+#endif
+    result.status = MINI_STOPPED;
+    return result;
+
 decoding_failed:
+#ifdef MINI_IK
+    if (window.count) llama_spec_ckpt_discard(engine->context);
+#endif
     mini_reset(engine);
     result.context_reset = true;
     result.error = "The model failed while generating the response.";

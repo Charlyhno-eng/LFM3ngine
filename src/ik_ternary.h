@@ -17,9 +17,19 @@ bool mini_ternary_supported(void);
 bool mini_ternary_can_pack(const struct ggml_tensor *tensor);
 void mini_ternary_pack(const struct ggml_tensor *source, struct ggml_tensor *packed);
 bool mini_ternary_repack(struct ggml_tensor *tensor);
-void mini_ternary_matvec(const struct ggml_tensor *weights, const void *activation,
-                         float *output, int worker, int workers);
+void mini_ternary_matmul(const struct ggml_tensor *weights, const void *input,
+                         size_t input_stride, void *output, size_t output_stride,
+                         int64_t tokens, int worker, int workers);
 
 #ifdef __cplusplus
 }
+#endif
+
+#if !defined(__cplusplus) && defined(__linux__) && defined(__x86_64__) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <stdatomic.h>
+#define MINI_TERNARY_WORK_SHARING
+
+void mini_ternary_matvec_shared(const struct ggml_tensor *weights, const void *input,
+                                float *output, atomic_int *next_tile);
 #endif
