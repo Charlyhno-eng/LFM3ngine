@@ -8,16 +8,16 @@
 
 enum { MINI_QUESTION_BYTES = 65536 };
 #ifdef MINI_IK
-enum { MINI_DEFAULT_THREADS = 3 };
+enum { MINI_MAX_AUTO_THREADS = 4 };
 #else
-enum { MINI_DEFAULT_THREADS = 2 };
+enum { MINI_MAX_AUTO_THREADS = 2 };
 #endif
 
 typedef struct MiniEngine MiniEngine;
 
 typedef struct {
     const char *model_path;
-    int threads;
+    int threads; // Zero selects a thread count for the available cores.
     int context;
     int max_tokens;
     uint32_t seed;

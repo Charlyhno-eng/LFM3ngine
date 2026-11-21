@@ -3,7 +3,7 @@
 function(mini_ik_replace variable before after)
     string(FIND "${${variable}}" "${before}" position)
     if(position EQUAL -1)
-        message(FATAL_ERROR "The ik_llama.cpp source changed. Review the compact ternary kernel integration.")
+        message(FATAL_ERROR "The ik_llama.cpp source changed. Review the Mini Inference integration.")
     endif()
     string(REPLACE "${before}" "${after}" updated "${${variable}}")
     set(${variable} "${updated}" PARENT_SCOPE)
@@ -71,6 +71,73 @@ mini_ik_replace(ggml_code [=[
             if (blck == 0 || info->type == MINI_TYPE_PQ2_COMPACT) {
                 fprintf(stderr, "%s: tensor '%s' has unsupported type %d\n",
 ]=])
+mini_ik_replace(ggml_code [=[
+struct ggml_compute_state_shared {
+]=] [=[
+struct ggml_compute_state_shared {
+    struct ggml_compute_state_shared * attention;
+]=])
+mini_ik_replace(ggml_code [=[
+    const bool use_iqk_fa = dst->op_params[4] != GGML_FLASH_ATTN_EXT_IQK_DISABLED;
+]=] [=[
+    const bool use_iqk_fa = dst->op_params[4] != GGML_FLASH_ATTN_EXT_IQK_DISABLED;
+    const barrier_t barrier = params->shared->cplan ? (barrier_t)ggml_barrier : mini_attention_barrier;
+]=])
+mini_ik_replace(ggml_code [=[
+// ggml_compute_forward_flash_attn_ext
+
+static void ggml_compute_forward_flash_attn_ext_f16(
+]=] [=[
+// ggml_compute_forward_flash_attn_ext
+
+#if GGML_USE_IQK_MULMAT
+static void mini_attention_barrier(void * shared) {
+    // A subset of the OpenMP team needs its own barrier.
+    ggml_barrier_impl(shared);
+}
+#endif
+
+static void ggml_compute_forward_flash_attn_ext_f16(
+]=])
+mini_ik_replace(ggml_code [=[
+                params->wdata, (barrier_t)ggml_barrier, (void *)params->shared, ith, nth, dst->op_params[4],
+]=] [=[
+                params->wdata, barrier, (void *)params->shared, ith, nth, dst->op_params[4],
+]=])
+mini_ik_replace(ggml_code [=[
+                ggml_compute_forward_flash_attn_ext(params, tensor);
+]=] [=[
+                // Keep the reference reduction order while the other graph operations use four workers.
+                const int workers = tensor->op_params[MINI_ATTN_WORKERS_PARAM];
+                if (params->shared->attention && workers == params->nth - 1) {
+                    if (params->ith < workers) {
+                        struct ggml_compute_params attention = *params;
+                        attention.nth = workers;
+                        attention.shared = params->shared->attention;
+                        ggml_compute_forward_flash_attn_ext(&attention, tensor);
+                    }
+                } else {
+                    ggml_compute_forward_flash_attn_ext(params, tensor);
+                }
+]=])
+mini_ik_replace(ggml_code [=[
+                    size_t size = iqk_fa_work_buffer_size(node, n_tasks);
+                    cur = MAX(cur, size);
+]=] [=[
+                    size_t size = iqk_fa_work_buffer_size(node, n_tasks);
+                    const int workers = node->op_params[MINI_ATTN_WORKERS_PARAM];
+                    if (n_tasks == MINI_REFERENCE_WORKERS + 1 && workers == MINI_REFERENCE_WORKERS) {
+                        size = MAX(size, iqk_fa_work_buffer_size(node, workers));
+                    }
+                    cur = MAX(cur, size);
+]=])
+mini_ik_replace(ggml_code [=[
+    struct ggml_compute_state_shared state_shared = {
+]=] [=[
+    struct ggml_compute_state_shared attention = { .n_threads = MINI_REFERENCE_WORKERS };
+    struct ggml_compute_state_shared state_shared = {
+        .attention                = n_threads == MINI_REFERENCE_WORKERS + 1 ? &attention : NULL,
+]=])
 mini_ik_add_patched_source(ggml "${ggml_cpu_source}" "${ggml_code}")
 target_sources(ggml PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik_ternary.c")
 
@@ -111,7 +178,7 @@ mini_ik_replace(ik_runtime_code [=[
                     iqk_repack_tensor(it.second);
                     if (it.second->type != orig_type) ++n_repacked;
 ]=] [=[
-                    if (model.arch != LLM_ARCH_QWEN35 || !mini_ternary_repack_ffn(it.second)) {
+                    if (model.arch != LLM_ARCH_QWEN35 || !mini_ternary_repack(it.second)) {
                         iqk_repack_tensor(it.second);
                     }
                     if (it.second->type != orig_type) ++n_repacked;
@@ -126,5 +193,15 @@ mini_ik_replace(ik_ffn_code [=[
 ]=] [=[
         up && gate && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != MINI_TYPE_PQ2_COMPACT && gate->type != MINI_TYPE_PQ2_COMPACT &&
+]=])
+mini_ik_replace(ik_ffn_code [=[
+        cb(cur, "fa", il);
+        ggml_flash_attn_ext_add_sinks(cur, sinks);
+]=] [=[
+        if (model.arch == LLM_ARCH_QWEN35) {
+            cur->op_params[MINI_ATTN_WORKERS_PARAM] = MINI_REFERENCE_WORKERS;
+        }
+        cb(cur, "fa", il);
+        ggml_flash_attn_ext_add_sinks(cur, sinks);
 ]=])
 mini_ik_add_patched_source(llama "${ik_ffn_source}" "${ik_ffn_code}")

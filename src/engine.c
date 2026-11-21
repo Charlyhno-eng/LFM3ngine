@@ -3,6 +3,8 @@
 
 #ifndef MINI_IK
 #include <ggml-cpu.h>
+#else
+#include "ik_ternary.h"
 #endif
 #include <llama.h>
 #include <ctype.h>
@@ -16,6 +18,9 @@
 #include <strings.h>
 #include <sys/random.h>
 #include <time.h>
+#ifndef MINI_IK
+#include <unistd.h>
+#endif
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -28,7 +33,8 @@ enum { BATCH_SIZE = 64, SMALL_BATCH_SIZE = 32, FRAME_SIZE = 32, SYSTEM_SIZE = 64
 static const char system_message[] =
     "<|im_start|>system\n"
     "Reply in the language of the latest user message "
-    "unless another language is requested. Be brief and accurate. "
+    "unless another language is requested. Give complete, accurate answers. "
+    "Develop the explanation when the question calls for it. Follow the requested length. "
     "Read typos in context. Acknowledge receipt briefly when asked.<|im_end|>\n";
 
 #ifdef MINI_IK
@@ -97,7 +103,7 @@ static bool continue_loading(float progress, void *data)
 }
 
 #ifdef MINI_IK
-static int cpu_order(int32_t order[CPU_SETSIZE])
+static int cpu_order(int32_t order[CPU_SETSIZE], int *physical)
 {
     cpu_set_t allowed;
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
@@ -133,6 +139,7 @@ static int cpu_order(int32_t order[CPU_SETSIZE])
             order[primary++] = cpu;
         }
     }
+    *physical = primary;
     return count;
 }
 #endif
@@ -219,25 +226,39 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     context.n_batch = (uint32_t)engine->batch_size;
     context.n_ubatch = context.n_batch;
     context.n_seq_max = 1;
-    context.n_threads = options->threads;
-    context.n_threads_batch = options->threads;
+    int threads = options->threads;
 #ifdef MINI_IK
     context.flash_attn = true;
     context.worst_case_tokens = 1; // Only one token needs logits in any batch.
     int32_t cpus[CPU_SETSIZE];
-    const uint32_t count = (uint32_t)cpu_order(cpus);
+    int physical = 0;
+    const int count = cpu_order(cpus, &physical);
+    if (!threads) {
+        threads = MINI_REFERENCE_WORKERS;
+        if (!options->low_memory && physical >= MINI_MAX_AUTO_THREADS && mini_ternary_supported()) {
+            threads = MINI_MAX_AUTO_THREADS;
+        }
+        if (physical > 0 && physical < threads) {
+            threads = physical;
+        }
+    }
     if (count > 0) {
-        if (context.n_threads > count) {
-            context.n_threads = count;
-            context.n_threads_batch = count;
+        if (threads > count) {
+            threads = count;
         }
         context.cpu_affinity = cpus;
-        context.n_cpu_affinity = context.n_threads;
+        context.n_cpu_affinity = threads;
     }
 #else
+    if (!threads) {
+        const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        threads = cpus > 0 && cpus < MINI_MAX_AUTO_THREADS ? (int)cpus : MINI_MAX_AUTO_THREADS;
+    }
     context.n_outputs_max = 1;
     context.no_perf = true;
 #endif
+    context.n_threads = threads;
+    context.n_threads_batch = threads;
     engine->context = llama_init_from_model(engine->model, context);
     *error = "Could not allocate the model context.";
     if (!engine->context) {
@@ -245,7 +266,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     }
 
 #ifndef MINI_IK
-    struct ggml_threadpool_params pool = ggml_threadpool_params_default(options->threads);
+    struct ggml_threadpool_params pool = ggml_threadpool_params_default(threads);
     pool.poll = 0; // Put workers to sleep between graph executions.
     engine->pool = ggml_threadpool_new(&pool);
     if (!engine->pool) {

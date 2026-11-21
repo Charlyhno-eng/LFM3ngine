@@ -34,15 +34,20 @@ typedef struct {
     __m512i high[2];
 } TernaryLookup;
 
+bool mini_ternary_supported(void)
+{
+    return __builtin_cpu_supports("avx512vbmi") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") &&
+           __builtin_cpu_supports("bmi2");
+}
+
 bool mini_ternary_can_pack(const struct ggml_tensor *tensor)
 {
     if (tensor->type != GGML_TYPE_PQ2_0 || !tensor->data ||
         tensor->ne[1] <= 0 || tensor->ne[1] % TERNARY_ROWS ||
         tensor->ne[2] != 1 || tensor->ne[3] != 1 || tensor->ne[0] <= 0 ||
         tensor->ne[0] > MAX_TERNARY_COLUMNS || tensor->ne[0] % MINI_TERNARY_BLOCK ||
-        !__builtin_cpu_supports("avx512vbmi") || !__builtin_cpu_supports("avx512bw") ||
-        !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c") ||
-        !__builtin_cpu_supports("bmi2")) {
+        !mini_ternary_supported()) {
         return false;
     }
     // PQ2_0 permits a fourth code. The compact format requires ternary data.
@@ -223,6 +228,11 @@ void mini_ternary_matvec(const struct ggml_tensor *weights, const void *activati
 
 #else
 
+bool mini_ternary_supported(void)
+{
+    return false;
+}
+
 bool mini_ternary_can_pack(const struct ggml_tensor *tensor)
 {
     (void)tensor;
@@ -249,11 +259,13 @@ void mini_ternary_matvec(const struct ggml_tensor *weights, const void *activati
 
 #endif
 
-bool mini_ternary_repack_ffn(struct ggml_tensor *tensor)
+bool mini_ternary_repack(struct ggml_tensor *tensor)
 {
     const char *name = ggml_get_name(tensor);
     const char *projection = strncmp(name, "blk.", 4) == 0 ? strchr(name + 4, '.') : NULL;
-    if (!projection || (strcmp(projection, ".ffn_gate.weight") && strcmp(projection, ".ffn_up.weight")) ||
+    if (!projection || (strcmp(projection, ".ffn_gate.weight") &&
+                        strcmp(projection, ".ffn_up.weight") &&
+                        strcmp(projection, ".attn_qkv.weight")) ||
         tensor->extra || !ggml_is_contiguous(tensor) || !mini_ternary_can_pack(tensor)) {
         return false;
     }

@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 static const char default_model[] = "Ternary-Bonsai-2-2B-PQ2_0.gguf";
-enum { DEFAULT_MAX_TOKENS = 192 };
+enum { DEFAULT_CONTEXT = 4096, LOW_MEMORY_CONTEXT = 1024, DEFAULT_MAX_TOKENS = 1024 };
 
 static const char *find_model(void)
 {
@@ -52,15 +52,15 @@ static void usage(FILE *stream, const char *program)
     fprintf(stream,
             "Usage: %s [options]\n"
             "  -m, --model FILE      Path to the GGUF file\n"
-            "  -t, --threads N       CPU threads (up to %d by default)\n"
-            "  -c, --context N       Context budget (default: 1024 tokens)\n"
+            "  -t, --threads N       CPU threads (up to %d selected automatically)\n"
+            "  -c, --context N       Context budget (default: %d tokens, %d with --low-memory)\n"
             "  -n, --max-tokens N    Maximum response length (default: %d tokens)\n"
             "  -s, --seed N          Seed for reproducible runs\n"
             "  -g, --greedy          Select the most likely token for benchmarking\n"
             "  -l, --low-memory      Reduce compute buffers and skip weight repacking\n"
             "  -p, --prompt TEXT     Ask a question in the terminal\n"
-            "  -h, --help            Show this help\n", program, MINI_DEFAULT_THREADS,
-            DEFAULT_MAX_TOKENS);
+            "  -h, --help            Show this help\n", program, MINI_MAX_AUTO_THREADS,
+            DEFAULT_CONTEXT, LOW_MEMORY_CONTEXT, DEFAULT_MAX_TOKENS);
 }
 
 static bool parse_number(const char *text, unsigned long minimum, unsigned long maximum,
@@ -91,13 +91,8 @@ static void print_output(const char *bytes, size_t length, MiniStats stats, void
 
 int main(int argc, char **argv)
 {
-    MiniOptions options = { .threads = MINI_DEFAULT_THREADS, .context = 1024,
-                            .max_tokens = DEFAULT_MAX_TOKENS,
+    MiniOptions options = { .max_tokens = DEFAULT_MAX_TOKENS,
                             .seed = UINT32_MAX };
-    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (cpus > 0 && cpus < options.threads) {
-        options.threads = (int)cpus;
-    }
     const char *question = NULL;
     const struct option flags[] = {
         { "model", required_argument, NULL, 'm' },
@@ -144,6 +139,9 @@ int main(int argc, char **argv)
     }
     if (!options.model_path) {
         options.model_path = find_model();
+    }
+    if (!options.context) {
+        options.context = options.low_memory ? LOW_MEMORY_CONTEXT : DEFAULT_CONTEXT;
     }
     if (!question) {
 #ifdef MINI_GUI

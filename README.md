@@ -43,40 +43,86 @@ cmake --build build-cli-verified --target mini-inference --parallel 4
 If CMake reports that the project has moved, configure a fresh build
 directory with `-B`. The cache stores absolute paths.
 
+## Response length
+
+The chat asks the model to develop explanations and respect the requested
+length. The default limit is 1,024 generated tokens per reply. Generation can
+end earlier when the model finishes the answer. The conversation has a
+4,096-token context by default. Use `--max-tokens N` and `--context N` to
+change these budgets in either GTK or the terminal. With `--low-memory`, the
+default context is 1,024 tokens.
+
+In a 16-token IK run on the i7-1195G7, increasing the context from 1,024 to
+4,096 tokens added about 36 MiB of peak resident memory.
+
 ## Measure throughput
 
-On x86-64, the default build uses IK with three CPU threads and prioritizes
-distinct physical cores within the process's allowed CPU set. Use
-`--threads N` to tune the thread count for your hardware.
+The IK backend prioritizes distinct physical cores within the process's
+allowed CPU set. With AVX-512 VBMI and four available cores, the repacked model
+uses four workers. Flash Attention keeps the three-worker reduction order.
+Machines with fewer available cores and builds without this SIMD path use up
+to three workers by default. Use `--threads N` to tune the thread count.
 
 ```sh
-./build-gtk-verified/mini-inference --greedy --max-tokens 128 \
-  --prompt 'Write a detailed story about an explorer visiting Mars. Include many details and dialogue.'
+./build-gtk-verified/mini-inference --greedy --context 4096 --max-tokens 384 \
+  --prompt 'Write a detailed science fiction story about an explorer visiting Mars. Develop the characters, explore the landscape, and include dialogue. Write at least 1000 words.'
 ```
 
-On the i7-1195G7, vectorized lookup preparation and compact packing of the FFN
-gate and up projections raised median throughput from **48.09 to 48.92 tok/s
-(+1.73%)**. Five interleaved runs per version used the command above and the
-same PQ2_0 GGUF, with commit `335170a` as the baseline. Throughput excludes
-model loading and time to first token.
-Median time from prompt submission to the first token rose from 0.22 to 0.28 s.
+On the i7-1195G7, median throughput rose from **49.00 to 51.94 tok/s
+(+6.0%)**. The first token arrived in 0.36 s, down from 0.41 s. Five
+interleaved runs per version used the command above and the same PQ2_0
+GGUF, system prompt, and 4,096-token context. The reference used the kernels
+from commit `87f4f37` and three workers. The current build selected four
+workers. Each run generated the same 384 tokens. Throughput is measured
+between the first and last tokens.
 
-The compact layout reads 28 bytes per 128 weights in these projections, down
-from 34. It retains the original ternary values and FP16 scales. The
-optimization uses AVX-512 VBMI and requires runtime weight repacking.
-Across five prompts in greedy mode and with seed 2026, all 1,280 token IDs and
-their full-vocabulary logit checksums matched the baseline at three threads.
+A separate 1,024-token run per version produced identical text at 48.24
+tok/s on the reference and 51.24 tok/s on the current build.
+
+Across seven prompts, including a prompt longer than one prefill batch, the
+reference and current build produced identical output in greedy mode and with
+seed 2026. All 1,616 sampled token IDs and full-vocabulary logit checksums
+matched with the same system prompt.
+
+The compact layout reads 28 bytes per 128 weights in the tied output
+projection, the FFN gate and up projections, and the recurrent block's joint
+QKV projection. The IK R8 layout uses 34 bytes. The runtime packing retains
+the original ternary values and FP16 scales.
 
 ## Optimization record
 
-The following exploratory runs used the same i7-1195G7. Four-thread runs in
-this table were compared against the previous kernel at four threads.
+The latest exploratory runs used four workers and generations of 192 to 384
+tokens on the i7-1195G7.
 
 | Experiment | Result | Decision |
 | --- | --- | --- |
-| Thread sweep | Two threads reached 44.24 tok/s and four reached 50.35–50.57. Five, six, and eight reached 47.22, 47.11, and 43.42 respectively. Four threads produced a different greedy token sequence from three on the Mars prompt. | Keep the three-thread default for the reference output. |
+| Compact recurrent projections | With the joint QKV projection added to the previous compact set, the median went from 51.59 to 52.52 tok/s. Adding the recurrent gate as well reached 52.23 tok/s. Two additional 384-token runs went from 52.40 to 53.15 tok/s with compact QKV at four workers. | Pack the joint QKV projection. |
+| Four trits with 16-bit table lookups | 47.38 tok/s versus 51.89 with the five-trit kernel in the same sweep. | Retain five trits per byte. |
+| Share the lookup across adjacent tiles | Two tiles reached 50.82 tok/s and four reached 46.43 tok/s. | Stream one tile at a time. |
+| Fuse FFN gate and up, or prepare lookups using packed byte multiplies | Fusion reached 52.15 tok/s. Packed byte multiplies reached 51.93 versus 51.63 in a separate sweep. | Retain the existing kernel. |
+
+The GGUF contains 32.5–32.8% zero weights across its PQ2_0 projections. The
+BITCOS storage layout becomes smaller than five-trit packing above 37.5%
+zeros. The model publisher reports that draft-head speculation was slower on
+everyday prompts for this model and ships it without a draft head.
+[BITCOS paper](https://arxiv.org/abs/2609.16338),
+[Prism model card](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf#speculative-decoding).
+
+### Compact FFN experiments
+
+In the previous three-worker comparison, vectorized lookup preparation and
+compact packing of gate and up raised the median from **48.09 to 48.92 tok/s
+(+1.73%)**. Five interleaved 128-token runs per version used the same PQ2_0
+GGUF, with commit `335170a` as the baseline. Time to the first token rose
+from 0.22 to 0.28 s. Across five prompts in greedy mode and with seed 2026,
+all 1,280 token IDs and their full-vocabulary logit checksums matched at
+three threads.
+
+| Experiment | Result | Decision |
+| --- | --- | --- |
+| Thread sweep with the original attention schedule | Two threads reached 44.24 tok/s and four reached 50.35–50.57. Five, six, and eight reached 47.22, 47.11, and 43.42 respectively. Four threads produced a different greedy token sequence from three on the Mars prompt. | The current four-worker schedule keeps the reference attention reduction order. |
 | Compact FFN gate and up with SIMD lookup preparation | Around 51.3–51.8 tok/s in exploratory four-thread runs. The earlier scalar preparation cost too much on intermediate layers. | Pack the gate and up projections. |
-| Compact FFN down or all eligible projections | Compact down alone reached 48.98 tok/s. Compacting all eligible projections reached 52.00 on the short prompt. On a long prompt, that variant took 2.79 s to the first token, versus 1.94 s with compact gate and up at a similar decoding rate. | Limit internal packing to gate and up. |
+| Compact FFN down or all eligible projections | Compact down alone reached 48.98 tok/s. Compacting all eligible projections reached 52.00 on the short prompt. On a long prompt, that variant took 2.79 s to the first token, versus 1.94 s with compact gate and up at a similar decoding rate. | Keep the existing IQK layout for down. |
 | VNNI loop restructuring, GFNI unpacking, and software prefetch | The fastest variants stayed within ordinary run-to-run variation. Prefetching internal weights reduced throughput in exploratory runs. | Keep the existing internal IQK kernels for other projections. |
 
 ### Earlier measurements
