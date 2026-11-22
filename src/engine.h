@@ -22,7 +22,6 @@ typedef struct {
     int max_tokens;
     uint32_t seed;
     bool greedy;
-    bool low_memory;
 } MiniOptions;
 
 typedef struct {

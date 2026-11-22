@@ -27,7 +27,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ggml_cpu_sourc
 file(READ "${ggml_cpu_source}" ggml_code)
 mini_ik_replace(ggml_code [=[#include "ggml-quants.h"]=] [=[#include "ggml-quants.h"
 #include "ik_ternary.h"
-#include "ik_barrier.h"]=])
+#include "ik_barrier.h"
+#include "ik_delta.h"]=])
 mini_ik_replace(ggml_code [=[    [GGML_TYPE_PQ2_0_R8] = {]=] [=[
     [MINI_TYPE_PQ2_COMPACT] = {
         .type_name     = "pq2_compact",
@@ -46,7 +47,8 @@ mini_ik_replace(ggml_code [=[
 ]=] [=[
 #ifdef MINI_TERNARY_WORK_SHARING
     const bool share_tiles = type == MINI_TYPE_PQ2_COMPACT && src1->type == GGML_TYPE_F32 &&
-                             nth > 1 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne01 <= INT_MAX;
+                             nth > 1 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne01 <= INT_MAX &&
+                             !src0->op_params[MINI_SHORTLIST_PARAM];
 #endif
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
@@ -185,6 +187,20 @@ mini_ik_replace(ggml_code [=[
                 }
 ]=])
 mini_ik_replace(ggml_code [=[
+    if (iqk_fused_delta_net(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
+]=] [=[
+#if defined(__AVX512F__) && defined(GGML_USE_IQK_MULMAT)
+    if (head_dim == MINI_DELTA_HEAD && n_tokens == 1 && n_seqs == 1 && n_heads <= INT_MAX - nth) {
+        mini_delta_decode_128((int)n_heads, gqa_ratio, repeat_type, src2->nb[2] / sizeof(float),
+                             q_data, k_data, v_data, g_data, beta_data,
+                             state_in, out_data, state_working, ith, nth);
+        return;
+    }
+#endif
+
+    if (iqk_fused_delta_net(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
+]=])
+mini_ik_replace(ggml_code [=[
                     size_t size = iqk_fa_work_buffer_size(node, n_tasks);
                     cur = MAX(cur, size);
 ]=] [=[
@@ -203,11 +219,36 @@ mini_ik_replace(ggml_code [=[
         .attention                = n_threads == MINI_REFERENCE_WORKERS + 1 ? &attention : NULL,
 ]=])
 mini_ik_add_patched_source(ggml "${ggml_cpu_source}" "${ggml_code}")
-target_sources(ggml PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik_ternary.c")
+target_sources(ggml PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ik_delta.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ik_ternary.c")
 
 file(READ "${ik_model_source}" ik_model_code)
 mini_ik_replace(ik_model_code [=[#include "llama-model.h"]=] [=[#include "llama-model.h"
 #include "ik_ternary.h"]=])
+mini_ik_replace(ik_model_code [=[
+bool llama_model::repack_tied_output() {
+]=] [=[
+extern "C" void mini_ternary_enable_shortlist(struct llama_model *model) {
+    auto *output = model->output;
+    if (model->arch != LLM_ARCH_QWEN35 || !output || output->type != MINI_TYPE_PQ2_COMPACT ||
+        output->ne[0] != MINI_SHORTLIST_COLUMNS || output->ne[1] != MINI_SHORTLIST_VOCAB) {
+        return;
+    }
+    const auto *vocab = llama_get_model_vocab(model);
+    if (llama_vocab_n_tokens(vocab) != MINI_SHORTLIST_VOCAB) {
+        return;
+    }
+    for (llama_token token = 0; token < MINI_SHORTLIST_VOCAB - MINI_SHORTLIST_SPECIAL_TOKENS; ++token) {
+        if (llama_vocab_is_eog(vocab, token)) {
+            return;
+        }
+    }
+    output->op_params[MINI_SHORTLIST_PARAM] = 1;
+}
+
+bool llama_model::repack_tied_output() {
+]=])
 mini_ik_replace(ik_model_code [=[
     auto * packed = ggml_dup_tensor(ctx.get(), original);
 ]=] [=[

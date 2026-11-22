@@ -2,6 +2,7 @@
 
 #include "ggml-quants.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,10 @@ enum {
     TERNARY_GROUPS = (MINI_TERNARY_BLOCK + TRITS_PER_CODE - 1) / TRITS_PER_CODE,
     ENCODE_BITS = 2 * TRITS_PER_CODE,
     MAX_TERNARY_COLUMNS = 8192,
+    SHORTLIST_BLOCKS = MINI_SHORTLIST_COLUMNS / MINI_TERNARY_BLOCK,
+    SHORTLIST_PREFIX = SHORTLIST_BLOCKS / 2,
+    SHORTLIST_DIVISOR = 8,
+    SHORTLIST_SPECIAL_TILES = MINI_SHORTLIST_SPECIAL_TOKENS / TERNARY_ROWS,
 };
 
 // Pack five ternary weights per byte. Each 128-weight block ends with a
@@ -188,20 +193,24 @@ void block_dot(const TernaryWeights *weights, const uint8_t *read_ahead,
 static TERNARY_SIMD inline __attribute__((always_inline))
 void matmul_tile(const struct ggml_tensor *weights, const block_q8_K128 *const activation[],
                  char *output, size_t output_stride, size_t tile, size_t prefetch_end,
-                 int blocks, int count, TernaryLookup lookup[blocks][count][TERNARY_GROUPS])
+                 int blocks, int count, TernaryLookup lookup[blocks][count][TERNARY_GROUPS],
+                 int first_block, int end_block)
 {
     const TernaryWeights *packed = weights->data;
     __m512 out[TERNARY_BATCH][4];
     for (int token = 0; token < count; ++token) {
         for (int i = 0; i < 4; ++i) {
-            out[token][i] = _mm512_setzero_ps();
+            out[token][i] = first_block ? _mm512_loadu_ps(
+                (float *)(output + token * output_stride) + tile * TERNARY_ROWS + 16 * i) :
+                _mm512_setzero_ps();
         }
     }
-    for (int ib = 0; ib < blocks; ++ib) {
+    for (int ib = first_block; ib < end_block; ++ib) {
         const TernaryWeights *block = &packed[tile * blocks + ib];
         // Stream eight cache lines ahead without prefetching past the range.
         const size_t offset = (tile * blocks + ib) * sizeof(*packed) + offsetof(TernaryWeights, codes);
-        const bool last_block = tile + 1 == prefetch_end && ib + 1 == blocks;
+        const bool last_block = (tile + 1 == prefetch_end && ib + 1 == end_block) ||
+                                (end_block < blocks && ib + 1 == end_block);
         const uint8_t *read_ahead = (const uint8_t *)packed + offset + (last_block ? 0 : 8 * TERNARY_ROWS);
         __m512i sums[TERNARY_BATCH][2];
         block_dot(block, read_ahead, count, lookup[ib], sums);
@@ -251,7 +260,7 @@ void matmul_tile_range(const struct ggml_tensor *weights, const char *input, siz
     }
 
     for (size_t tile = begin; tile < end; ++tile) {
-        matmul_tile(weights, activation, output, output_stride, tile, end, blocks, count, lookup);
+        matmul_tile(weights, activation, output, output_stride, tile, end, blocks, count, lookup, 0, blocks);
     }
 }
 
@@ -272,7 +281,7 @@ TERNARY_SIMD void mini_ternary_matvec_shared(const struct ggml_tensor *weights, 
          tile < tiles;
          tile = atomic_fetch_add_explicit(next_tile, 1, memory_order_relaxed)) {
         matmul_tile(weights, activation, (char *)output, 0, (size_t)tile, (size_t)tiles,
-                    blocks, 1, lookup);
+                    blocks, 1, lookup, 0, blocks);
     }
 }
 #endif
@@ -285,6 +294,87 @@ void matvec_tile_range(const struct ggml_tensor *weights, const char *input, cha
     matmul_tile_range(weights, input, 0, output, 0, begin, end, 1);
 }
 
+typedef struct {
+    float score;
+    size_t tile;
+} CandidateTile;
+
+// A bounded min-heap keeps the best partial tile scores for each worker.
+static void offer_tile(CandidateTile heap[], size_t *count, size_t capacity, CandidateTile next)
+{
+    size_t index = 0;
+    if (*count < capacity) {
+        index = (*count)++;
+        while (index && next.score < heap[(index - 1) / 2].score) {
+            heap[index] = heap[(index - 1) / 2];
+            index = (index - 1) / 2;
+        }
+    } else {
+        if (next.score <= heap[0].score) {
+            return;
+        }
+        while (2 * index + 1 < *count) {
+            size_t child = 2 * index + 1;
+            if (child + 1 < *count && heap[child + 1].score < heap[child].score) {
+                ++child;
+            }
+            if (next.score <= heap[child].score) {
+                break;
+            }
+            heap[index] = heap[child];
+            index = child;
+        }
+    }
+    heap[index] = next;
+}
+
+static TERNARY_SIMD __attribute__((noinline))
+void matvec_shortlist(const struct ggml_tensor *weights, const void *input, float *output,
+                      size_t begin, size_t end)
+{
+    const block_q8_K128 *activation[] = {input};
+    TernaryLookup lookup[SHORTLIST_BLOCKS][1][TERNARY_GROUPS];
+    for (int ib = 0; ib < SHORTLIST_BLOCKS; ++ib) {
+        prepare_lookup(&activation[0][ib], lookup[ib][0]);
+    }
+
+    const size_t special_begin = MINI_SHORTLIST_VOCAB / TERNARY_ROWS - SHORTLIST_SPECIAL_TILES;
+    const size_t capacity = (end - begin + SHORTLIST_DIVISOR - 1) / SHORTLIST_DIVISOR;
+    CandidateTile heap[capacity];
+    size_t count = 0;
+    // Save the first half of each ordinary tile's dot products in the output.
+    for (size_t tile = begin; tile < end && tile < special_begin; ++tile) {
+        matmul_tile(weights, activation, (char *)output, 0, tile, end,
+                    SHORTLIST_BLOCKS, 1, lookup, 0, SHORTLIST_PREFIX);
+        const float *proxy = output + tile * TERNARY_ROWS;
+        const __m512 a = _mm512_max_ps(_mm512_loadu_ps(proxy), _mm512_loadu_ps(proxy + 16));
+        const __m512 b = _mm512_max_ps(_mm512_loadu_ps(proxy + 32), _mm512_loadu_ps(proxy + 48));
+        const float score = _mm512_reduce_max_ps(_mm512_max_ps(a, b));
+        offer_tile(heap, &count, capacity, (CandidateTile){score, tile});
+    }
+    bool keep[end - begin];
+    memset(keep, 0, sizeof(keep));
+    for (size_t i = 0; i < count; ++i) {
+        keep[heap[i].tile - begin] = true;
+    }
+    // Resume the original FMA sequence on retained tiles. Score the reserved
+    // final tiles in full so an end-of-generation token can always compete.
+    const __m512 omitted = _mm512_set1_ps(-INFINITY);
+    for (size_t tile = begin; tile < end; ++tile) {
+        if (tile >= special_begin) {
+            matmul_tile(weights, activation, (char *)output, 0, tile, end,
+                        SHORTLIST_BLOCKS, 1, lookup, 0, SHORTLIST_BLOCKS);
+        } else if (keep[tile - begin]) {
+            matmul_tile(weights, activation, (char *)output, 0, tile, tile + 1,
+                        SHORTLIST_BLOCKS, 1, lookup, SHORTLIST_PREFIX, SHORTLIST_BLOCKS);
+        } else {
+            for (int row = 0; row < TERNARY_ROWS; row += 16) {
+                _mm512_storeu_ps(output + tile * TERNARY_ROWS + row, omitted);
+            }
+        }
+    }
+}
+
 TERNARY_SIMD void mini_ternary_matmul(const struct ggml_tensor *weights, const void *input,
                                     size_t input_stride, void *output, size_t output_stride,
                                     int64_t tokens, int worker, int workers)
@@ -293,6 +383,11 @@ TERNARY_SIMD void mini_ternary_matmul(const struct ggml_tensor *weights, const v
     const size_t begin = tiles * worker / workers;
     const size_t end = tiles * (worker + 1) / workers;
     if (begin == end) {
+        return;
+    }
+
+    if (tokens == 1 && weights->op_params[MINI_SHORTLIST_PARAM]) {
+        matvec_shortlist(weights, input, output, begin, end);
         return;
     }
 

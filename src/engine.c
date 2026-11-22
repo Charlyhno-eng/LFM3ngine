@@ -27,7 +27,7 @@
 #define MINI_AVX2_LOGITS
 #endif
 
-enum { VERIFY_WIDTH = 5, MATCH_LENGTH = 5, BATCH_SIZE = 64, SMALL_BATCH_SIZE = 32, FRAME_SIZE = 32, SYSTEM_SIZE = 64,
+enum { VERIFY_WIDTH = 5, MATCH_LENGTH = 5, BATCH_SIZE = 64, FRAME_SIZE = 32, SYSTEM_SIZE = 64,
        TOP_K = 20, PENALTY_WINDOW = 64 };
 
 static const char system_message[] =
@@ -160,7 +160,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     struct llama_model_params model = llama_model_default_params();
     model.n_gpu_layers = 0;
 #ifdef MINI_IK
-    model.repack_tensors = !options->low_memory;
+    model.repack_tensors = true;
     model.flash_attn = true;
 #else
     model.load_mode = LLAMA_LOAD_MODE_MMAP;
@@ -183,6 +183,10 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
         !strstr(chat, "<|im_start|>")) {
         goto failed;
     }
+
+#ifdef MINI_IK
+    mini_ternary_enable_shortlist(engine->model);
+#endif
 
     engine->vocab = model_vocab(engine->model);
     // Text-only ChatML from the Bonsai 2 GGUF, with enable_thinking=false.
@@ -224,7 +228,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     }
 
     struct llama_context_params context = llama_context_default_params();
-    engine->batch_size = options->low_memory ? SMALL_BATCH_SIZE : BATCH_SIZE;
+    engine->batch_size = BATCH_SIZE;
     context.n_ctx = (uint32_t)options->context;
     context.n_batch = (uint32_t)engine->batch_size;
     context.n_ubatch = context.n_batch;
@@ -238,7 +242,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     const int count = cpu_order(cpus, &physical);
     if (!threads) {
         threads = MINI_REFERENCE_WORKERS;
-        if (!options->low_memory && physical >= MINI_MAX_AUTO_THREADS && mini_ternary_supported()) {
+        if (physical >= MINI_MAX_AUTO_THREADS && mini_ternary_supported()) {
             threads = MINI_MAX_AUTO_THREADS;
         }
         if (physical > 0 && physical < threads) {

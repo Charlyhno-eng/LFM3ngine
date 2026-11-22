@@ -1,15 +1,17 @@
 #define _POSIX_C_SOURCE 200809L
 #include "engine.h"
 
+#ifdef MINI_BENCHMARK
 #include <errno.h>
 #include <getopt.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 static const char default_model[] = "Ternary-Bonsai-2-2B-PQ2_0.gguf";
-enum { DEFAULT_CONTEXT = 4096, LOW_MEMORY_CONTEXT = 1024, DEFAULT_MAX_TOKENS = 1024 };
+enum { DEFAULT_CONTEXT = 4096, DEFAULT_MAX_TOKENS = 1024 };
 
 static const char *find_model(void)
 {
@@ -47,20 +49,20 @@ static const char *find_model(void)
     return "model/Ternary-Bonsai-2-2B-PQ2_0.gguf";
 }
 
+#ifdef MINI_BENCHMARK
 static void usage(FILE *stream, const char *program)
 {
     fprintf(stream,
             "Usage: %s [options]\n"
             "  -m, --model FILE      Path to the GGUF file\n"
             "  -t, --threads N       CPU threads (up to %d selected automatically)\n"
-            "  -c, --context N       Context budget (default: %d tokens, %d with --low-memory)\n"
+            "  -c, --context N       Context budget (default: %d tokens)\n"
             "  -n, --max-tokens N    Maximum response length (default: %d tokens)\n"
             "  -s, --seed N          Seed for reproducible runs\n"
             "  -g, --greedy          Select the most likely token for benchmarking\n"
-            "  -l, --low-memory      Reduce compute buffers and skip weight repacking\n"
             "  -p, --prompt TEXT     Ask a question in the terminal\n"
             "  -h, --help            Show this help\n", program, MINI_MAX_AUTO_THREADS,
-            DEFAULT_CONTEXT, LOW_MEMORY_CONTEXT, DEFAULT_MAX_TOKENS);
+            DEFAULT_CONTEXT, DEFAULT_MAX_TOKENS);
 }
 
 static bool parse_number(const char *text, unsigned long minimum, unsigned long maximum,
@@ -78,7 +80,9 @@ static bool parse_number(const char *text, unsigned long minimum, unsigned long 
     *value = number;
     return true;
 }
+#endif
 
+#ifndef MINI_GUI
 static void print_output(const char *bytes, size_t length, MiniStats stats, void *data)
 {
     (void)stats;
@@ -89,6 +93,19 @@ static void print_output(const char *bytes, size_t length, MiniStats stats, void
     }
 }
 
+static void report_stats(MiniStats stats)
+{
+    if (stats.tokens) {
+        fputc('\n', stdout);
+        fflush(stdout);
+        fprintf(stderr, "%d tokens | %.2f tok/s | first token %.2f s\n",
+                stats.tokens, stats.tokens_per_second, stats.first_seconds);
+    }
+}
+
+#endif
+
+#ifdef MINI_BENCHMARK
 int main(int argc, char **argv)
 {
     MiniOptions options = { .max_tokens = DEFAULT_MAX_TOKENS,
@@ -101,13 +118,12 @@ int main(int argc, char **argv)
         { "max-tokens", required_argument, NULL, 'n' },
         { "seed", required_argument, NULL, 's' },
         { "greedy", no_argument, NULL, 'g' },
-        { "low-memory", no_argument, NULL, 'l' },
         { "prompt", required_argument, NULL, 'p' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
     int flag;
-    while ((flag = getopt_long(argc, argv, "m:t:c:n:s:glp:h", flags, NULL)) != -1) {
+    while ((flag = getopt_long(argc, argv, "m:t:c:n:s:gp:h", flags, NULL)) != -1) {
         unsigned long n;
         switch (flag) {
         case 'm': options.model_path = optarg; break;
@@ -128,7 +144,6 @@ int main(int argc, char **argv)
             options.seed = (uint32_t)n;
             break;
         case 'g': options.greedy = true; break;
-        case 'l': options.low_memory = true; break;
         case 'p': question = optarg; break;
         case 'h': usage(stdout, argv[0]); return 0;
         default: goto invalid;
@@ -141,15 +156,11 @@ int main(int argc, char **argv)
         options.model_path = find_model();
     }
     if (!options.context) {
-        options.context = options.low_memory ? LOW_MEMORY_CONTEXT : DEFAULT_CONTEXT;
+        options.context = DEFAULT_CONTEXT;
     }
     if (!question) {
-#ifdef MINI_GUI
-        return mini_gui(&options);
-#else
-        fputs("This build runs in the terminal. Pass a question with --prompt.\n", stderr);
+        fputs("Pass a benchmark question with --prompt.\n", stderr);
         goto invalid;
-#endif
     }
 
     atomic_bool cancel = false;
@@ -161,11 +172,7 @@ int main(int argc, char **argv)
     }
     const MiniResult result = mini_generate(engine, question, &cancel, print_output, NULL);
     mini_close(engine);
-    if (result.stats.tokens) {
-        fputc('\n', stdout);
-        fprintf(stderr, "%d tokens | %.2f tok/s | first token %.2f s\n",
-                result.stats.tokens, result.stats.tokens_per_second, result.stats.first_seconds);
-    }
+    report_stats(result.stats);
     if (result.error) {
         fprintf(stderr, "%s\n", result.error);
         return 1;
@@ -176,3 +183,51 @@ invalid:
     usage(stderr, argv[0]);
     return 2;
 }
+
+#else
+int main(int argc, char **argv)
+{
+    if (argc != 1) {
+        fprintf(stderr, "Usage: %s\n", argv[0]);
+        return 2;
+    }
+    const MiniOptions options = {
+        .model_path = find_model(),
+        .context = DEFAULT_CONTEXT,
+        .max_tokens = DEFAULT_MAX_TOKENS,
+        .seed = UINT32_MAX,
+    };
+#ifdef MINI_GUI
+    return mini_gui(&options);
+#else
+    atomic_bool cancel = false;
+    const char *error;
+    MiniEngine *engine = mini_open(&options, &cancel, &error);
+    if (!engine) {
+        fprintf(stderr, "%s (%s)\n", error, options.model_path);
+        return 1;
+    }
+
+    char *question = NULL;
+    size_t capacity = 0;
+    const bool interactive = isatty(STDIN_FILENO);
+    if (interactive) {
+        fputs("> ", stderr);
+    }
+    while (getline(&question, &capacity, stdin) >= 0) {
+        const MiniResult result = mini_generate(engine, question, &cancel, print_output, NULL);
+        report_stats(result.stats);
+        if (result.error) {
+            fprintf(stderr, "%s\n", result.error);
+        }
+        if (interactive) {
+            fputs("> ", stderr);
+        }
+    }
+    const int status = ferror(stdin) ? 1 : 0;
+    free(question);
+    mini_close(engine);
+    return status;
+#endif
+}
+#endif

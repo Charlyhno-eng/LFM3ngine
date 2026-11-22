@@ -27,6 +27,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--reference", type=Path, help="baseline executable for alternating runs")
+    parser.add_argument("--allow-output-differences", action="store_true",
+                        help="report output differences between the two binaries")
     parser.add_argument("--runs", type=positive_int, default=5, help="runs per executable")
     parser.add_argument("--tokens", type=positive_int, default=384)
     parser.add_argument("--context", type=positive_int, default=4096)
@@ -42,14 +44,18 @@ def main():
     if args.threads:
         opts += ["--threads", str(args.threads)]
 
+    if args.allow_output_differences and not args.reference:
+        parser.error("--allow-output-differences requires --reference")
     binaries = [("current", args.binary.resolve())]
     if args.reference:
         binaries.insert(0, ("reference", args.reference.resolve()))
     rates = {label: [] for label, _ in binaries}
     first_times = {label: [] for label, _ in binaries}
-    reference_output = None
+    expected = {}
+    output_matches = 0
     for run in range(args.runs):
         order = binaries if run % 2 == 0 else reversed(binaries)
+        outputs = {}
         for label, binary in order:
             try:
                 result = subprocess.run([binary, *opts], capture_output=True)
@@ -63,21 +69,25 @@ def main():
             if int(count) < 2:
                 sys.exit("Need at least two generated tokens to measure decode throughput")
             output = (count, result.stdout)
-            if reference_output is None:
-                reference_output = output
-            elif output != reference_output:
+            key = label if args.allow_output_differences else "full"
+            if output != expected.setdefault(key, output):
                 sys.exit(f"Generated text or token count differed at run {run + 1} ({label})")
+            outputs[label] = output
             rates[label].append(float(speed))
             first_times[label].append(float(first))
             print(f"{run + 1} {label}  {int(count)} tokens  {float(speed):.2f} tok/s  "
                   f"first token {float(first):.2f} s", flush=True)
+        if args.allow_output_differences:
+            output_matches += outputs["current"] == outputs["reference"]
     for label, values in rates.items():
         print(f"{label} median {statistics.median(values):.2f} tok/s  "
               f"range {min(values):.2f}–{max(values):.2f}  "
               f"median first token {statistics.median(first_times[label]):.2f} s")
-    if args.reference:
+    if len(binaries) == 2:
         ratio = statistics.median(rates["current"]) / statistics.median(rates["reference"])
         print(f"Median change {100 * (ratio - 1):+.2f}%")
+    if args.allow_output_differences:
+        print(f"Identical text and token count in {output_matches}/{args.runs} pairs")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,7 @@
 # Mini Inference
 
-Lightweight Linux chat for the local Ternary Bonsai 2 2B model. The default
-model path is `model/Ternary-Bonsai-2-2B-PQ2_0.gguf`. Use `--model FILE` to
-select a different path.
+Lightweight Linux chat for the local Ternary Bonsai 2 2B model. Place the
+GGUF at `model/Ternary-Bonsai-2-2B-PQ2_0.gguf`.
 
 ## Download the model
 
@@ -36,9 +35,11 @@ To build a terminal-only version with the Prism backend, run these commands.
 ```sh
 cmake -S . -B build-cli-verified -DMINI_GUI=OFF -DMINI_IK=OFF
 cmake --build build-cli-verified --target mini-inference --parallel 4
-./build-cli-verified/mini-inference --low-memory --greedy --max-tokens 32 \
-  --prompt 'Write a detailed story about an explorer visiting Mars. Include many details and dialogue.'
+./build-cli-verified/mini-inference
 ```
+
+The terminal build reads one question per line and keeps the conversation
+across questions. Press Ctrl+D to exit.
 
 If CMake reports that the project has moved, configure a fresh build
 directory with `-B`. The cache stores absolute paths.
@@ -54,14 +55,32 @@ the corresponding Bonsai logits. On a mismatch the engine restores the CPU
 checkpoint, replays the accepted inputs and continues with the selected token.
 The engine also allocates a token history and additional verification buffers.
 
+### Output shortlist
+
+GTK and the terminal use the shortlist by default with the IK backend,
+AVX-512 VBMI, and the repacked Bonsai 2 2B PQ2_0 model. For single output
+rows, the CPU scores the vocabulary using the first half of the projection. Each worker ranks groups of 64 tokens by
+their highest partial score and completes the top eighth of its groups,
+resuming the original floating-point accumulation. The final 512 token
+IDs, which include the end-of-generation tokens, are always scored in
+full. Batched prompt-lookup verification uses the full vocabulary.
+
+The shortlist can change replies because the sampler only sees the completed
+scores. On other configurations, the engine scores the full vocabulary. Build the benchmark target to compare against a saved full-vocabulary build.
+
+```sh
+cmake --build build-gtk-verified --target mini-inference-bench --parallel 4
+python3 tools/bench_decode.py build-gtk-verified/mini-inference-bench \
+  --reference /path/to/full-vocab/mini-inference --allow-output-differences \
+  --runs 5 --tokens 384 --threads 4
+```
+
 ## Response length
 
 The chat asks the model to develop explanations and respect the requested
 length. The default limit is 1,024 generated tokens per reply. Generation can
 end earlier when the model finishes the answer. The conversation has a
-4,096-token context by default. Use `--max-tokens N` and `--context N` to
-change these budgets in either GTK or the terminal. With `--low-memory`, the
-default context is 1,024 tokens.
+4,096-token context.
 
 In a 16-token IK run on the i7-1195G7, increasing the context from 1,024 to
 4,096 tokens added about 36 MiB of peak resident memory.
@@ -72,20 +91,22 @@ The IK backend prioritizes distinct physical cores within the process's
 allowed CPU set. With AVX-512 VBMI and four available cores, the repacked model
 uses four workers. Flash Attention keeps the three-worker reduction order.
 Machines with fewer available cores and builds without this SIMD path use up
-to three workers by default. Use `--threads N` to tune the thread count.
+to three workers automatically. The separate benchmark executable accepts
+thread counts, prompts, seeds, and token limits.
 
 ```sh
-./build-gtk-verified/mini-inference --greedy --context 4096 --max-tokens 384 \
+cmake --build build-gtk-verified --target mini-inference-bench --parallel 4
+./build-gtk-verified/mini-inference-bench --greedy --context 4096 --max-tokens 384 \
   --prompt 'Write a detailed science fiction story about an explorer visiting Mars. Develop the characters, explore the landscape, and include dialogue. Write at least 1000 words.'
 ```
 
-For repeated measurements, run `python3 tools/bench_decode.py build-gtk-verified/mini-inference`
+For repeated measurements, run `python3 tools/bench_decode.py build-gtk-verified/mini-inference-bench`
 from the repository root. Add `--reference /path/to/previous/mini-inference` to
 alternate the binaries and verify their output. Use `--prompt` and `--seed` to
 measure a particular conversation starter with sampling.
 
-On the i7-1195G7, five completed pairs of 384-token runs with the command
-above produced identical text. Median throughput rose from **51.92 to
+Before the shortlist was introduced, five pairs of 384-token runs on the
+i7-1195G7 produced identical text. Median throughput rose from **51.92 to
 53.79 tok/s (+3.6%)** against commit `cd4a218`. The ranges were 51.59–53.16
 and 53.60–54.71 tok/s. Median time to first token went from 0.36 to 0.37 s.
 
@@ -111,6 +132,103 @@ QKV projection. The IK R8 layout uses 34 bytes. The runtime packing retains
 the original ternary values and FP16 scales.
 
 ## Optimization record
+
+### Output shortlist and exact ternary kernel trials
+
+The shortlist uses the PQ2_0 output matrix itself as a first-pass predictor.
+It reuses the partial sums when it reads the rest of the weights for a
+selected group. With four workers, it completes about 13% of the groups
+and reads about 56% of the output weights per single-row evaluation before
+counting prefetches.
+
+On the i7-1195G7, five alternating pairs used four workers and a 4,096-token
+context. Both modes generated the requested number of tokens in every run.
+The generated text differed between modes in both workloads.
+
+| Workload | Full vocabulary | Shortlist | Change | Median first-token time |
+| --- | ---: | ---: | ---: | ---: |
+| Mars story, greedy, 384 tokens | 56.65 tok/s | 59.32 tok/s | +4.71% | 0.34 to 0.33 s |
+| Linux page cache in French, seed 2026, 192 tokens | 58.48 tok/s | 61.10 tok/s | +4.48% | 0.40 to 0.40 s |
+
+Three additional Mars pairs compared full-vocabulary mode with the build
+from before the shortlist integration. The text matched in all pairs.
+Median throughput went from 56.83 to 56.58 tok/s.
+
+The exploratory six-block prefix reached 61.96 tok/s versus 57.22 tok/s on
+the 192-token Mars story. In forced replay across five 128-token prompts,
+it matched 633 of 640 greedy next-token choices. It first differed on the
+French, Japanese, and Arabic prompts. The eight-block prefix reached
+60.12 tok/s in the same Mars sweep and matched all 640 next-token choices
+on those short trajectories. The default shortlist uses the eight-block prefix. Longer generations can diverge.
+
+In a separate seven-prompt replay, both modes received the same token
+history at every step. The eight-block shortlist matched 862 of 862
+greedy selections and 852 of 862 selections with seed 2026. The logits
+in all 15,872 retained groups checked over 32 steps matched bit for bit.
+
+The exact-kernel trials below preserve the ternary weights and FP16 scales.
+They used alternating runs on the i7-1195G7 with four workers and a
+4,096-token context. All pairs produced the same output.
+
+| Trial | Workload | Pairs | Reference | Trial |
+| --- | --- | ---: | ---: | ---: |
+| Store dot products as two signed radix-255 digits | Mars, 256 tokens | 3 | 57.39 tok/s | 56.54 tok/s |
+| Accumulate six groups at a time as two signed radix-32 digits | Mars, 384 tokens | 5 | 56.88 tok/s | 56.77 tok/s |
+| Same radix-32 kernel | French, 192 tokens, seed 2026 | 5 | 58.65 tok/s | 58.42 tok/s |
+| Same radix-32 kernel | Repeated sentence, 139 tokens | 3 | 100.31 tok/s | 101.23 tok/s |
+| Four-trit signed tables with radix-32 accumulation | Mars, 256 tokens | 3 | 57.38 tok/s | 51.27 tok/s |
+| Store a range-coded FP16 scale and the last three trits in 16 bits | Mars, 256 tokens | 4 | 57.09 tok/s | 57.53 tok/s |
+
+The scale-packing trial reduced the tied output payload from 28 to 27
+bytes per 128 weights. Its runs ranged from 54.62 to 57.68 tok/s. These exact
+kernel alternatives remained benchmark prototypes.
+
+### Decode kernels and recurrent state
+
+The starting build from commit `cbc7485` reached a median of 50.98 tok/s
+(45.00–56.67) across four 192-token runs on the i7-1195G7. Each trial below
+alternated the starting build and the trial build with four workers, a
+4,096-token context, and the same PQ2_0 model. The Mars story used greedy
+sampling. The French explanation of the Linux page cache used seed 2026.
+All paired runs produced identical text and token counts.
+
+| Trial | Workload | Pairs | Reference | Trial | Change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Precompute positive and negative AVX-512 lookup entries | Mars, 192 tokens | 4 | 56.81 tok/s | 54.61 tok/s | −3.88% |
+| Rotate and quantize each activation block before one barrier | Mars, 384 tokens | 4 | 56.47 tok/s | 56.22 tok/s | −0.43% |
+| Assign contiguous weight ranges per worker, with work stealing | Mars, 384 tokens | 4 | 56.36 tok/s | 54.38 tok/s | −3.51% |
+| Build the upper two trits as a separate lookup | Mars, 384 tokens | 4 | 56.58 tok/s | 56.28 tok/s | −0.52% |
+| Use signed byte lookups when the exact dot product fits | Mars, 384 tokens | 4 | 56.82 tok/s | 57.33 tok/s | +0.91% |
+| Same bounded byte lookup | French, 192 tokens | 4 | 58.25 tok/s | 57.74 tok/s | −0.88% |
+| Update 64 recurrent-state rows at a time and omit the initial copy | Mars, 384 tokens | 4 | 56.42 tok/s | 56.64 tok/s | +0.38% |
+| Same 64-row state update | French, 192 tokens | 4 | 57.96 tok/s | 57.86 tok/s | −0.17% |
+| Update the full recurrent head directly from the previous state | Mars, 384 tokens | 3 | 57.31 tok/s | 57.99 tok/s | +1.19% |
+| Same full-head state update | French, 192 tokens | 3 | 57.98 tok/s | 58.58 tok/s | +1.03% |
+| Repeat the full-head state update | French, 192 tokens | 4 | 58.18 tok/s | 58.39 tok/s | +0.35% |
+| Keep SIMD accumulators in the same registers across lookup groups | Mars, 384 tokens | 4 | 57.52 tok/s | 57.69 tok/s | +0.30% |
+| Reorder SIMD rows once after all blocks have accumulated | Mars, 384 tokens | 4 | 56.56 tok/s | 56.97 tok/s | +0.72% |
+| Same delayed row reordering | French, 192 tokens | 4 | 57.91 tok/s | 57.97 tok/s | +0.10% |
+
+The full-head recurrent update is enabled on the AVX-512 single-token,
+single-sequence path for 128-element heads. It projects the previous state
+directly and writes each updated head without first copying the old state.
+The other trials were discarded. The final build won seven of eight pairs.
+
+| Final build | Pairs | Reference | Final | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Mars story, 384 tokens | 4 | 56.23 tok/s | 56.67 tok/s | +0.79% |
+| Linux page cache in French, 192 tokens | 4 | 58.33 tok/s | 58.58 tok/s | +0.42% |
+
+The final build matched 716 full-vocabulary logit checksums on the story,
+the French explanation, and a repeated-sentence workload. A four-turn
+comparison also matched through context reuse, cancellation and reset.
+Two further 64-token checks matched at three workers and at one worker
+with `--low-memory`.
+
+In a separate instrumented run covering 96 single-token graphs, weight
+projections accounted for about 88% of CPU graph time. Compact internal
+projections took 39.4%, the tied output projection took 19.4%, and R8
+projections took 29.1%. The recurrent-state update accounted for 4.1%.
 
 ### Fusing signs into the CPU Hadamard rotation
 
@@ -163,7 +281,7 @@ To repeat the comparison, point `baseline` at a saved binary from before
 prompt lookup became the default and run it with its ordinary settings.
 
 ```sh
-binary=build-gtk-verified/mini-inference
+binary=build-gtk-verified/mini-inference-bench
 baseline=/path/to/previous/mini-inference
 python3 tools/bench_decode.py "$binary" --reference "$baseline" \
   --threads 4 --runs 3 --tokens 192 \
@@ -365,7 +483,7 @@ A previous three-run comparison on this processor reported **23.17 to
 | Compact packing across the feed-forward layers | Packing gate, up, and down weights caused the fused up/gate operation to abort. Packing only the down projection ran, but scored 21.41 tok/s in one trial versus 24.78 for the reference run and increased first-token latency from 0.32 to 0.46 s. | Keep compact packing limited to the tied output. |
 | PTQ1_0 on CPU | The denser model reached 18.53 tok/s and 0.51 s to first token at three threads. | Keep PQ2_0 as the default model. |
 | Prism Vulkan on Intel Iris Xe | Full PQ2_0 offload reached 8.44 tok/s and 2.99 s to first token. PTQ1_0 did not finish within the 40-second test window. | Keep CPU inference on this machine. |
-| Low-memory mode and headless Prism | Both IK and Prism generated valid replies in their low-memory smoke tests. The short replies cannot establish sustained throughput. | Keep this mode available for memory-constrained systems. |
+| Low-memory mode and headless Prism | Both IK and Prism generated valid replies in their low-memory smoke tests. The short replies cannot establish sustained throughput. | The terminal Prism build uses mapped weights. |
 
 ## GTK accessibility bus warning
 
