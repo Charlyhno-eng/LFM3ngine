@@ -176,6 +176,15 @@ mini_ik_replace(ggml_code [=[
                 }
 ]=])
 mini_ik_replace(ggml_code [=[
+                iqk_hadamard(tensor, params->ith, params->nth);
+]=] [=[
+                if (tensor->src[1]) {
+                    mini_hadamard_signed(tensor, params->ith, params->nth);
+                } else {
+                    iqk_hadamard(tensor, params->ith, params->nth);
+                }
+]=])
+mini_ik_replace(ggml_code [=[
                     size_t size = iqk_fa_work_buffer_size(node, n_tasks);
                     cur = MAX(cur, size);
 ]=] [=[
@@ -243,6 +252,25 @@ mini_ik_add_patched_source(llama "${ik_runtime_source}" "${ik_runtime_code}")
 file(READ "${ik_ffn_source}" ik_ffn_code)
 mini_ik_replace(ik_ffn_code [=[#include "llama-build-context.h"]=] [=[#include "llama-build-context.h"
 #include "ik_ternary.h"]=])
+mini_ik_replace(ik_ffn_code [=[
+    const bool signs_first = !inverse;
+    if (signs_first && t.signs) {
+]=] [=[
+    const bool signs_first = !inverse;
+    const bool fuse_signs = signs_first && t.signs && t.signs->type == GGML_TYPE_F32 &&
+        ggml_is_vector(t.signs) && ggml_is_contiguous(t.signs) && ggml_is_contiguous(res) &&
+        t.signs->ne[0] == res->ne[0] && res->ne[0] % t.block_size == 0;
+    if (signs_first && t.signs && !fuse_signs) {
+]=])
+mini_ik_replace(ik_ffn_code [=[
+    rot = ggml_hadamard(ctx0, rot, (int) n);
+]=] [=[
+    rot = ggml_hadamard(ctx0, rot, (int) n);
+    if (fuse_signs) {
+        // Broadcast the sign vector inside the CPU Hadamard operation.
+        rot->src[1] = t.signs;
+    }
+]=])
 mini_ik_replace(ik_ffn_code [=[
         up && gate && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
 ]=] [=[

@@ -112,6 +112,39 @@ the original ternary values and FP16 scales.
 
 ## Optimization record
 
+### Fusing signs into the CPU Hadamard rotation
+
+The starting build reached a median of 56.28 tok/s (55.20–56.55) across
+five 192-token runs on the i7-1195G7. Each trial below alternated five runs
+per build with four workers, a 4,096-token context, the same PQ2_0 model,
+and the greedy Mars story prompt.
+
+| Trial | Reference | Trial | Change | Decision |
+| --- | ---: | ---: | ---: | --- |
+| Arrange packed rows in the order produced by SIMD byte unpacks | 56.38 tok/s | 55.77 tok/s | −1.08% | Discarded |
+| Divide quantization and lookup preparation among workers, then share the tables | 56.34 tok/s | 56.35 tok/s | +0.02% | Discarded |
+| Apply the signs while loading the first Hadamard butterfly stages | 56.19 tok/s | 57.07 tok/s | +1.57% | Kept |
+
+The fused rotation removes a separate graph operation and its intermediate
+activation. Tracing confirmed that the feed-forward gate and up projections
+use distinct rotated activations, so a prototype that required them to share
+one activation did not run on Bonsai.
+
+| Follow-up workload | Tokens | Pairs | Reference | Fused rotation |
+| --- | ---: | ---: | ---: | ---: |
+| Mars story, greedy | 384 | 4 | 56.94 tok/s | 57.63 tok/s |
+| Explain the Linux page cache in French, seed 2026 | 192 | 4 | 57.24 tok/s | 58.02 tok/s |
+| Repeat an English sentence, greedy | 139 | 4 | 99.31 tok/s | 100.40 tok/s |
+
+Each comparison generated identical text and token counts. The shared
+lookup variant also ran three additional pairs on the 384-token story
+(57.00 vs. 56.44 tok/s) and the French explanation (57.16 tok/s each).
+The reference and fused rotation matched all 716 full-vocabulary logit
+checksums across the three follow-up workloads. A separate four-turn chat
+matched through context reuse, cancellation and reset.
+Three final pairs per workload confirmed 56.81 to 57.84 tok/s on the
+384-token story and 57.35 to 58.11 tok/s on the French explanation.
+
 ### Verifying multiple tokens per CPU pass
 
 On the i7-1195G7, alternating runs with four workers, a 4,096-token

@@ -20,6 +20,7 @@ bool mini_ternary_repack(struct ggml_tensor *tensor);
 void mini_ternary_matmul(const struct ggml_tensor *weights, const void *input,
                          size_t input_stride, void *output, size_t output_stride,
                          int64_t tokens, int worker, int workers);
+void mini_hadamard_signed(struct ggml_tensor *output, int worker, int workers);
 
 #ifdef __cplusplus
 }

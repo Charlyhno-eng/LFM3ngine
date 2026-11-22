@@ -344,6 +344,70 @@ void mini_ternary_matmul(const struct ggml_tensor *weights, const void *input,
 
 #endif
 
+static void signed_hadamard_block(float *output, const float *input, const float *signs, int width)
+{
+    int step = 1;
+#if defined(__AVX512F__)
+    if (width >= 16) {
+        // Apply the signs while loading the first four butterfly stages.
+        for (int i = 0; i < width; i += 16) {
+            __m512 v = _mm512_mul_ps(_mm512_loadu_ps(input + i), _mm512_loadu_ps(signs + i));
+            __m512 p = _mm512_permute_ps(v, _MM_SHUFFLE(2, 3, 0, 1));
+            v = _mm512_mask_sub_ps(_mm512_add_ps(v, p), 0xaaaa, p, v);
+            p = _mm512_permute_ps(v, _MM_SHUFFLE(1, 0, 3, 2));
+            v = _mm512_mask_sub_ps(_mm512_add_ps(v, p), 0xcccc, p, v);
+            p = _mm512_shuffle_f32x4(v, v, _MM_SHUFFLE(2, 3, 0, 1));
+            v = _mm512_mask_sub_ps(_mm512_add_ps(v, p), 0xf0f0, p, v);
+            p = _mm512_shuffle_f32x4(v, v, _MM_SHUFFLE(1, 0, 3, 2));
+            v = _mm512_mask_sub_ps(_mm512_add_ps(v, p), 0xff00, p, v);
+            _mm512_storeu_ps(output + i, v);
+        }
+        step = 16;
+    }
+#endif
+    if (step == 1) {
+        for (int i = 0; i < width; ++i) {
+            output[i] = input[i] * signs[i];
+        }
+    }
+    for (; step < width; step *= 2) {
+        for (int i = 0; i < width; i += 2 * step) {
+            for (int j = i; j < i + step; ++j) {
+                const float a = output[j], b = output[j + step];
+                output[j] = a + b;
+                output[j + step] = a - b;
+            }
+        }
+    }
+
+    // Match IK's per-stage rounding of the normalization factor.
+    float scale = 1.0f;
+    for (int h = 1; h < width; h *= 2) {
+        scale *= 0.707106781f;
+    }
+    for (int i = 0; i < width; ++i) {
+        output[i] *= scale;
+    }
+}
+
+void mini_hadamard_signed(struct ggml_tensor *output, int worker, int workers)
+{
+    const int width = output->op_params[0];
+    const int64_t blocks = ggml_nelements(output) / width;
+    const int64_t blocks_per_worker = (blocks + workers - 1) / workers;
+    const int64_t begin = blocks_per_worker * worker;
+    const int64_t end = begin + blocks_per_worker < blocks ? begin + blocks_per_worker : blocks;
+    const struct ggml_tensor *signs = output->src[1];
+    const float *input = output->src[0]->data;
+    const float *factors = signs->data;
+    float *values = output->data;
+    for (int64_t block = begin; block < end; ++block) {
+        const int64_t offset = block * width;
+        signed_hadamard_block(values + offset, input + offset,
+                              factors + offset % signs->ne[0], width);
+    }
+}
+
 bool mini_ternary_repack(struct ggml_tensor *tensor)
 {
     const char *name = ggml_get_name(tensor);
