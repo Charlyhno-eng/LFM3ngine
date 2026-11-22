@@ -7,7 +7,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { TRANSCRIPT_CHARS = 65536 };
+enum { TRANSCRIPT_CHARS = 65536, PROMPT_HISTORY_LIMIT = 100 };
 
 static const char chat_css[] =
     "window.mini-chat, .mini-chat headerbar {"
@@ -94,6 +94,9 @@ typedef struct {
     bool reset_next;
     bool stopping;
     char *queued_question;
+    GPtrArray *prompt_history;
+    guint history_position;
+    char *history_draft;
     long page_size;
     gint64 last_wall;
     gint64 last_cpu;
@@ -398,6 +401,12 @@ static void send_question(GtkWidget *widget, gpointer data)
         return;
     }
     char *question = g_strchomp(g_strdup(draft));
+    if (gui->prompt_history->len == PROMPT_HISTORY_LIMIT) {
+        g_ptr_array_remove_index(gui->prompt_history, 0);
+    }
+    g_ptr_array_add(gui->prompt_history, g_strdup(question));
+    gui->history_position = gui->prompt_history->len;
+    g_clear_pointer(&gui->history_draft, g_free);
     if (gui->phase == READY) {
         start_question(gui, question);
     } else {
@@ -408,6 +417,41 @@ static void send_question(GtkWidget *widget, gpointer data)
     gtk_entry_set_text(gui->entry, "");
     refresh_controls(gui);
     gtk_widget_grab_focus(GTK_WIDGET(gui->entry));
+}
+
+static gboolean navigate_prompt_history(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    Gui *gui = data;
+    if (event->state & gtk_accelerator_get_default_mod_mask()) {
+        return FALSE;
+    }
+
+    const guint end = gui->prompt_history->len;
+    if (event->keyval == GDK_KEY_Up || event->keyval == GDK_KEY_KP_Up) {
+        if (gui->history_position == 0) {
+            return end > 0;
+        }
+        if (gui->history_position == end) {
+            gui->history_draft = g_strdup(gtk_entry_get_text(gui->entry));
+        }
+        --gui->history_position;
+    } else if (event->keyval == GDK_KEY_Down || event->keyval == GDK_KEY_KP_Down) {
+        if (gui->history_position == end) {
+            return end > 0;
+        }
+        ++gui->history_position;
+    } else {
+        return FALSE;
+    }
+
+    const char *prompt = gui->history_position == end ? gui->history_draft :
+                         g_ptr_array_index(gui->prompt_history, gui->history_position);
+    gtk_entry_set_text(gui->entry, prompt);
+    gtk_editable_set_position(GTK_EDITABLE(widget), -1);
+    if (gui->history_position == end) {
+        g_clear_pointer(&gui->history_draft, g_free);
+    }
+    return TRUE;
 }
 
 static void stop_generation(GtkButton *button, gpointer data)
@@ -471,6 +515,7 @@ int mini_gui(const MiniOptions *options)
     }
 
     Gui gui = { .options = options, .incoming = g_string_new(NULL), .page_size = sysconf(_SC_PAGESIZE) };
+    gui.prompt_history = g_ptr_array_new_with_free_func(g_free);
     g_mutex_init(&gui.lock);
     g_cond_init(&gui.request);
     atomic_init(&gui.cancel, false);
@@ -560,6 +605,7 @@ int mini_gui(const MiniOptions *options)
     gtk_box_pack_end(GTK_BOX(footer), GTK_WIDGET(gui.ram), false, false, 0);
 
     g_signal_connect(gui.entry, "changed", G_CALLBACK(entry_changed), &gui);
+    g_signal_connect(gui.entry, "key-press-event", G_CALLBACK(navigate_prompt_history), &gui);
     g_signal_connect(gui.entry, "activate", G_CALLBACK(send_question), &gui);
     g_signal_connect(gui.send, "clicked", G_CALLBACK(send_question), &gui);
     g_signal_connect(gui.stop, "clicked", G_CALLBACK(stop_generation), &gui);
@@ -579,6 +625,8 @@ int mini_gui(const MiniOptions *options)
     }
     g_free(gui.question);
     g_free(gui.queued_question);
+    g_free(gui.history_draft);
+    g_ptr_array_unref(gui.prompt_history);
     g_string_free(gui.incoming, true);
     g_cond_clear(&gui.request);
     g_mutex_clear(&gui.lock);
