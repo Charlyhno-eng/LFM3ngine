@@ -12,7 +12,7 @@
 | `src/app/options.h`, `src/app/terminal_io.*` | Shared chat defaults, terminal streaming and metrics formatting. |
 | `src/engine.c`, `src/engine.h` | Load the model, assemble the ChatML prompt, own the conversation state, sample tokens, and stream results through a callback. |
 | `src/ik/` | IK CPU kernels and private integration headers. |
-| `cmake/` | Adapt the pinned IK sources at configuration time. |
+| `cmake/` | Adapt the pinned IK sources and build the optional musl launcher. |
 | `tools/bench_decode.py` | Alternate benchmark executables and compare their metrics and outputs. |
 
 The GTK module, terminal chat and benchmark use the same C11 `mini-engine`

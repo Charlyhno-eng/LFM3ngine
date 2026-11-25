@@ -10,7 +10,7 @@ provide an exploratory result, the record preserves the available detail.
 
 | Area | Results and decisions |
 | --- | --- |
-| Graphical idle memory | [XCB welcome screen](#xcb-welcome-screen) · [X11 resource sampling](#x11-welcome-resource-sampling) · [Original Xlib welcome screen](#x11-welcome-before-gtk) · [Initial GTK startup reductions](#gtk-startup-without-a-model) |
+| Graphical idle memory | [Static XCB and musl](#static-xcb-and-musl-welcome-screen) · [XCB welcome screen](#xcb-welcome-screen) · [X11 resource sampling](#x11-welcome-resource-sampling) · [Original Xlib welcome screen](#x11-welcome-before-gtk) · [Initial GTK startup reductions](#gtk-startup-without-a-model) |
 | Local model selection | [Five GGUF compatibility checks and paired decode measurements](#local-model-selection) |
 | November 25 decode experiments | [Prompt lookup, projection layouts, and runtime trials](decode-2026-11-25.md) |
 | Output projection | [Striped layout and grouped verification](#striped-output-projection-and-five-row-verification) · [Shortlist and exact kernel alternatives](#output-shortlist-and-exact-ternary-kernel-trials) |
@@ -141,6 +141,38 @@ selection of a GGUF path with spaces, GTK handoff under the same PID,
 engine module loading and window-manager close. An isolated session bus
 verified GTK startup with each accessibility flag enabled. The Xlib and
 XCB welcome screenshots were pixel-identical above the resource footer.
+
+#### Static XCB and musl welcome screen
+
+In an exploratory idle sample of the dynamic XCB launcher, glibc
+accounted for 1,536 KiB of RSS and its loader for 232 KiB. Build the same
+welcome code with musl and static XCB, Xau and Xdmcp. Compile with size optimization and
+separate sections so the linker can discard unused code. Keep the
+position-independent static build as the `MINI_X11_MUSL` option. The
+standard build continues to use the system XCB library.
+
+Five alternating pairs of Release IK launches on the i7-1195G7 under
+KWin/X11 compared the dynamic launcher from `2918bf5` with the CMake musl
+build. Samples came from `/proc/PID/smaps_rollup` three seconds after
+launch, before opening the model chooser. The AT-SPI property was present.
+No sample had a child process, GTK, the engine module or a model loaded.
+
+| Metric | Dynamic median (KiB) | Static musl median (KiB) |
+| --- | ---: | ---: |
+| RSS | 2,236 | 188 |
+| PSS | 270 | 184 |
+| Private resident pages | 216 | 184 |
+
+RSS fell by 91.6% and ranged from 184 to 188 KiB with musl. The stripped
+launcher grew from 26 to 122 KiB on disk. A position-dependent musl
+prototype reached 180 KiB RSS. Keep static PIE so the kernel can load
+the executable at a randomized address.
+
+Xephyr/Metacity checks covered keyboard and mouse activation, canceling
+the chooser, selecting a GGUF path with spaces, GTK handoff under the same
+PID, engine module loading, window-manager close and both AT-SPI flags.
+A separate Xephyr run verified a display that required an Xauthority
+cookie.
 
 ### GTK startup without a model
 

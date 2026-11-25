@@ -34,6 +34,21 @@ When copying the graphical build, keep `mini-inference-engine.so` and the
 companion `mini-inference-gtk`, if generated, beside `mini-inference`.
 The `mini-inference` build target generates the required files.
 
+### Lower-memory X11 welcome screen
+
+On a native Linux build with GTK and X11, `MINI_X11_MUSL=ON` links the
+welcome screen statically with musl and XCB. The first build downloads
+the pinned X.Org sources. On Debian or Ubuntu, install `musl-tools` and `python3` in
+addition to the usual build dependencies.
+
+```sh
+cmake -S . -B build-x11-musl -DMINI_X11_MUSL=ON
+cmake --build build-x11-musl --target mini-inference --parallel 4
+./build-x11-musl/mini-inference
+```
+
+See the [idle memory measurements](optimization/README.md#static-xcb-and-musl-welcome-screen).
+
 ## Response length
 
 The chat asks the model to develop explanations and respect the requested
