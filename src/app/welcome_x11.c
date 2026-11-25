@@ -71,7 +71,7 @@ static bool prefer_gtk(void)
            (scale && strcmp(scale, "1") != 0) || getenv("GDK_DPI_SCALE");
 }
 
-static bool accessibility_bus(Display *display, Window root)
+static bool has_accessibility_bus(Display *display)
 {
     const Atom property = XInternAtom(display, "AT_SPI_BUS", True);
     if (property == None) {
@@ -81,12 +81,36 @@ static bool accessibility_bus(Display *display, Window root)
     int format;
     unsigned long count, bytes;
     unsigned char *value = NULL;
-    const int status = XGetWindowProperty(display, root, property, 0, 0, False,
+    const int status = XGetWindowProperty(display, DefaultRootWindow(display), property, 0, 0, False,
         AnyPropertyType, &type, &format, &count, &bytes, &value);
     if (value) {
         XFree(value);
     }
     return status == Success && bytes > 0;
+}
+
+static bool accessibility_requires_gtk(Display *display, const char *gtk)
+{
+    if (!has_accessibility_bus(display)) {
+        return false;
+    }
+
+    // Keep the session bus libraries in a short-lived child.
+    const pid_t child = fork();
+    if (child == 0) {
+        close(ConnectionNumber(display));
+        execl(gtk, gtk, "--accessibility-inactive", (char *)NULL);
+        _exit(1);
+    }
+    if (child == -1) {
+        return true;
+    }
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    return waited == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 }
 
 static void fill(Welcome *w, int x, int y, int width, int height, int radius, enum Color color)
@@ -423,7 +447,7 @@ int main(int argc, char **argv)
         return 1;
     }
     Display *display = prefer_gtk() ? NULL : XOpenDisplay(NULL);
-    if (display && !accessibility_bus(display, DefaultRootWindow(display))) {
+    if (display && !accessibility_requires_gtk(display, gtk)) {
         if (show_welcome(display, gtk) == 0) {
             return 0;
         }

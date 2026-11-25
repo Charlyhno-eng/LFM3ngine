@@ -6,6 +6,7 @@
 | `src/app/gtk_main.c` | Start the GTK chat or handle an initial file-picker request. |
 | `src/app/main.c` | Drive the line-oriented terminal chat. |
 | `src/app/gui.c` | GTK widgets, prompt history, and coordination between the main loop and the engine worker. |
+| `src/app/markdown.c` | Render CommonMark nodes into the GTK transcript using text tags. |
 | `src/app/engine_loader.c`, `src/app/engine_module.*` | Load the GTK build's engine module and provide access to its C API. |
 | `src/app/benchmark.c` | Parse benchmark flags and run a single prompt. |
 | `src/app/options.h`, `src/app/terminal_io.*` | Shared chat defaults, terminal streaming and metrics formatting. |
@@ -21,7 +22,9 @@ target. With `MINI_GUI=ON` and X11 support available at build time,
 The picker returns the selected path over a pipe. On acceptance the
 launcher replaces itself with the GTK chat under the same PID. On a
 Wayland session or when the GTK welcome is requested, it starts GTK
-directly. The GTK executable opens the adjacent engine module on demand.
+directly. When X11 advertises an AT-SPI bus, a short-lived companion
+process checks whether accessibility is active before the launcher chooses
+the welcome screen. The GTK executable opens the adjacent engine module on demand.
 The terminal chat and benchmark link the engine directly.
 With `MINI_GUI=OFF`, the chat reads one question per line. `MINI_IK` selects
 the backend independently of the interface. CMake fetches a pinned revision
@@ -35,8 +38,9 @@ instance and serializes generation, reset and shutdown. The GTK worker is
 that caller in the graphical chat. The first accepted file path creates the
 chat widgets and starts the worker, which loads the engine module on that
 thread. The worker closes the previous engine before opening another model
-and posts output to the main loop, which updates the widgets. The atomic
-cancellation flag lets the interface request a stop during generation.
+and posts output to the main loop, which accumulates and renders the active
+reply as Markdown. The atomic cancellation flag lets the interface request
+a stop during generation.
 
 The engine tracks the decoded position and can defer the last sampled token
 until the next decode. When a new turn fits, the engine reuses the committed

@@ -2,8 +2,8 @@
 
 Building requires CMake 3.22 or later, C and C++ compilers, and network
 access on the first configuration to fetch the selected backend. GTK builds
-also require pkg-config and the GTK 3 development headers. Build commands
-are in the [root README](../README.md).
+also fetch cmark and require pkg-config and the GTK 3 development headers.
+Build commands are in the [root README](../README.md).
 
 ## Graphical chat
 
@@ -11,12 +11,15 @@ Use the launch command in the [root README](../README.md). The welcome screen
 shows **No model loaded**. Click **Choose a GGUF model** and select a file.
 On X11 the welcome screen opens before GTK. The first file chooser runs
 in a short-lived process, so canceling it returns to the same welcome
-screen. Selecting a file opens the GTK chat. Wayland, detected
-accessibility settings, and explicit `GTK_USE_PORTAL=1` use the GTK welcome
-screen. Set `MINI_GTK_WELCOME=1` to request that welcome screen on X11.
+screen. Selecting a file opens the GTK chat. Wayland, active accessibility
+settings, and explicit `GTK_USE_PORTAL=1` use the GTK welcome screen.
+On X11 the launcher checks accessibility status if the display advertises
+an AT-SPI bus. Set `MINI_GTK_WELCOME=1` to request the GTK welcome screen.
 
 The chat supports Ternary Bonsai 2 and 2.5 and Qwen 3.5 text models with the
 compatible ChatML template. The active filename appears above the conversation.
+The chat formats Markdown in assistant replies as they arrive, including
+headings, bold, italics, lists, block quotes, and code.
 
 You can submit a question while the model loads or queue the next question during
 generation. Use **Stop** to end the current response and **New chat** to start a
@@ -69,6 +72,7 @@ systemctl --user restart at-spi-dbus-bus.service
 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress
 ```
 
-For headless GTK tests, give each test session a private, owner-only
-`XDG_RUNTIME_DIR` before starting `dbus-run-session`. AT-SPI creates its
-socket in that directory.
+For headless GTK tests, start the test display first. Export its `DISPLAY`
+and a private, owner-only `XDG_RUNTIME_DIR` before starting `dbus-run-session`
+so that the AT-SPI service uses the test display and creates its socket in
+the private directory.

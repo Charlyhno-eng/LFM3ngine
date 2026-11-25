@@ -78,6 +78,19 @@ if(MINI_IK)
 endif()
 
 if(MINI_GUI)
+    FetchContent_Declare(cmark
+        URL https://codeload.github.com/commonmark/cmark/tar.gz/refs/tags/0.31.1
+        URL_HASH SHA256=3da93db5469c30588cfeb283d9d62edfc6ded9eb0edc10a4f5bbfb7d722ea802
+    )
+    function(mini_add_cmark)
+        set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+        set(BUILD_TESTING OFF)
+        set(BUILD_SHARED_LIBS OFF)
+        FetchContent_MakeAvailable(cmark)
+        set_target_properties(cmark_exe PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    endfunction()
+    mini_add_cmark()
+
     set(MINI_GTK_TARGET mini-inference)
     if(XLIB_FOUND AND GDK_X11_FOUND)
         set(MINI_GTK_TARGET mini-inference-gtk)
@@ -86,10 +99,11 @@ if(MINI_GUI)
         target_link_libraries(mini-inference PRIVATE PkgConfig::XLIB)
         add_dependencies(mini-inference mini-inference-gtk)
     endif()
-    add_executable(${MINI_GTK_TARGET} src/app/gtk_main.c src/app/gui.c src/app/engine_loader.c)
+    add_executable(${MINI_GTK_TARGET}
+        src/app/gtk_main.c src/app/gui.c src/app/markdown.c src/app/engine_loader.c)
     target_include_directories(${MINI_GTK_TARGET} PRIVATE src)
     target_compile_features(${MINI_GTK_TARGET} PRIVATE c_std_11)
-    target_link_libraries(${MINI_GTK_TARGET} PRIVATE PkgConfig::GTK3 ${CMAKE_DL_LIBS})
+    target_link_libraries(${MINI_GTK_TARGET} PRIVATE PkgConfig::GTK3 cmark ${CMAKE_DL_LIBS})
     if(XLIB_FOUND AND GDK_X11_FOUND)
         target_compile_definitions(${MINI_GTK_TARGET} PRIVATE MINI_X11_WELCOME)
         target_compile_options(${MINI_GTK_TARGET} PRIVATE -Wall -Wextra -Wpedantic)

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "gui.h"
 #include "engine_module.h"
+#include "markdown.h"
 
 #include <dlfcn.h>
 #include <gtk/gtk.h>
@@ -114,6 +115,9 @@ typedef struct {
     GtkTextView *transcript;
     GtkTextBuffer *buffer;
     GtkTextMark *bottom;
+    GtkTextMark *reply_start;
+    GtkTextBuffer *reply_scratch;
+    GString *reply;
     GtkAdjustment *scroll;
     GtkWidget *composer;
     GtkEntry *entry;
@@ -264,6 +268,10 @@ static void start_question(Gui *gui, char *question)
     append(gui, "You\n", "speaker");
     append(gui, question, NULL);
     append(gui, "\n\nAssistant\n", "speaker");
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(gui->buffer, &end);
+    gtk_text_buffer_move_mark(gui->buffer, gui->reply_start, &end);
+    g_string_truncate(gui->reply, 0);
     gtk_text_view_scroll_mark_onscreen(gui->transcript, gui->bottom);
 
     gui->phase = GENERATING;
@@ -299,8 +307,10 @@ static gboolean apply_update(gpointer data)
     if (text) {
         const double end = gtk_adjustment_get_upper(gui->scroll) - gtk_adjustment_get_page_size(gui->scroll);
         const bool follow = gtk_adjustment_get_value(gui->scroll) >= end - 32.0;
-        append(gui, text, NULL);
+        g_string_append(gui->reply, text);
         g_free(text);
+
+        mini_markdown_update(gui->buffer, gui->reply_start, gui->reply_scratch, gui->reply->str, gui->reply->len);
         if (follow) {
             gtk_text_view_scroll_mark_onscreen(gui->transcript, gui->bottom);
         }
@@ -756,9 +766,12 @@ static void create_chat(Gui *gui)
     gui->buffer = gtk_text_view_get_buffer(gui->transcript);
     gtk_text_buffer_create_tag(gui->buffer, "speaker", "weight", PANGO_WEIGHT_SEMIBOLD,
                                "scale", 0.88, "foreground", "#c3d1e2", NULL);
+    mini_markdown_create_tags(gui->buffer);
+    gui->reply_scratch = gtk_text_buffer_new(gtk_text_buffer_get_tag_table(gui->buffer));
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(gui->buffer, &end);
     gui->bottom = gtk_text_buffer_create_mark(gui->buffer, NULL, &end, false);
+    gui->reply_start = gtk_text_buffer_create_mark(gui->buffer, NULL, &end, true);
 
     gui->composer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
     gtk_style_context_add_class(gtk_widget_get_style_context(gui->composer), "composer");
@@ -826,7 +839,12 @@ int mini_gui(const MiniOptions *options, const char *initial_model)
         return 1;
     }
 
-    Gui gui = { .options = options, .incoming = g_string_new(NULL), .page_size = sysconf(_SC_PAGESIZE) };
+    Gui gui = {
+        .options = options,
+        .incoming = g_string_new(NULL),
+        .reply = g_string_new(NULL),
+        .page_size = sysconf(_SC_PAGESIZE),
+    };
     gui.prompt_history = g_ptr_array_new_with_free_func(g_free);
     g_mutex_init(&gui.lock);
     g_cond_init(&gui.request);
@@ -893,6 +911,8 @@ int mini_gui(const MiniOptions *options, const char *initial_model)
     g_free(gui.queued_question);
     g_free(gui.history_draft);
     g_ptr_array_unref(gui.prompt_history);
+    g_clear_object(&gui.reply_scratch);
+    g_string_free(gui.reply, true);
     g_string_free(gui.incoming, true);
     g_cond_clear(&gui.request);
     g_mutex_clear(&gui.lock);

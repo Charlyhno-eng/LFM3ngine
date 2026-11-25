@@ -55,6 +55,31 @@ RSS from 2.71 to 1.60 MiB and raised PSS from 0.41 to 1.59 MiB. Keep the
 dynamically linked X11 launcher for its lower proportional memory cost
 and 27 KiB executable. The static trial executables were 1.1 and 2.1 MiB.
 
+#### X11 idle memory with an AT-SPI bus
+
+After restarting the desktop AT-SPI service, its X11 property sent the
+launcher to GTK even though both `IsEnabled` and `ScreenReaderEnabled`
+were false. The launcher now checks those flags in a short-lived
+companion process. Keep this change. GTK opens when accessibility is
+active, explicitly requested, or the status check fails.
+
+Five alternating pairs on the i7-1195G7 with KWin/X11 compared Release IK
+builds immediately before and after this change, with the service running
+and both flags false. Each sample came from `/proc/PID/smaps_rollup`
+three seconds after launch, before opening the chooser. Medians are in MiB.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| RSS | 33.50 | 2.77 |
+| PSS | 14.30 | 0.34 |
+| Private resident pages | 11.05 | 0.28 |
+
+RSS ranged from 33.34 to 33.68 MiB before and 2.75 to 2.82 MiB after.
+The updated launcher had no child process or GTK mapping when sampled.
+An isolated Xvfb test verified GTK startup with either accessibility flag
+enabled and with the explicit GTK override. Below 3 MiB RSS, the launcher
+also opened and canceled the chooser, then handed off to GTK on selection.
+
 ### GTK startup without a model
 
 The welcome screen defers the transcript, composer, inference worker and
