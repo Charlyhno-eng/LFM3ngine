@@ -4,6 +4,10 @@
 
 Run the local Ternary Bonsai 2 2B model (PQ2_0 GGUF) in a lightweight Linux chat for IoT hardware. The application is written in C11, provides a GTK 3 interface and a terminal mode, and calls the C/C++ inference engine through its C API.
 
+Keep RAM usage as low as possible, especially at idle before loading a model. Preserve the lightweight X11 welcome path and defer loading GTK and the inference engine until needed.
+
+The current startup baseline is **2.77 MiB RSS** (median of five Release IK launches on the i7-1195G7 under KWin/X11). Samples were taken three seconds after launch, before opening the model chooser. See the [startup memory measurements](docs/optimization/README.md#x11-idle-memory-with-an-at-spi-bus).
+
 ## Current behavior
 
 - The user can queue the first question while the model loads. Responses stream as they are generated, generation can be stopped, and the context is reused across turns.

@@ -1,8 +1,6 @@
 #define _GNU_SOURCE
-#include <X11/Xatom.h>
-#include <X11/Xlib.h>
-#include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <xcb/xcb.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,12 +21,17 @@ enum { BUTTON_WIDTH = 224, BUTTON_HEIGHT = 44 };
 enum Color { BACKGROUND, CARD, BORDER, TEXT, MUTED, BUTTON, HOVER, FOCUS, ERROR };
 
 typedef struct {
-    Display *display;
-    Window window;
-    GC gc;
-    XFontStruct *title;
-    XFontStruct *text;
-    unsigned long colors[ERROR + 1];
+    xcb_font_t id;
+    int16_t widths[128];
+} Font;
+
+typedef struct {
+    xcb_connection_t *connection;
+    xcb_window_t window;
+    xcb_gcontext_t gc;
+    xcb_atom_t protocols, close_window;
+    Font title, text;
+    uint32_t colors[ERROR + 1];
     int width, height;
     int button_x, button_y;
     bool focused, hover, pressed, picker_failed;
@@ -71,34 +74,38 @@ static bool prefer_gtk(void)
            (scale && strcmp(scale, "1") != 0) || getenv("GDK_DPI_SCALE");
 }
 
-static bool has_accessibility_bus(Display *display)
+static xcb_atom_t intern_atom(xcb_connection_t *connection, const char *name, bool existing)
 {
-    const Atom property = XInternAtom(display, "AT_SPI_BUS", True);
-    if (property == None) {
-        return false;
-    }
-    Atom type;
-    int format;
-    unsigned long count, bytes;
-    unsigned char *value = NULL;
-    const int status = XGetWindowProperty(display, DefaultRootWindow(display), property, 0, 0, False,
-        AnyPropertyType, &type, &format, &count, &bytes, &value);
-    if (value) {
-        XFree(value);
-    }
-    return status == Success && bytes > 0;
+    xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(connection,
+        xcb_intern_atom(connection, existing, strlen(name), name), NULL);
+    const xcb_atom_t atom = reply ? reply->atom : XCB_ATOM_NONE;
+    free(reply);
+    return atom;
 }
 
-static bool accessibility_requires_gtk(Display *display, const char *gtk)
+static bool has_accessibility_bus(xcb_connection_t *connection, xcb_window_t root)
 {
-    if (!has_accessibility_bus(display)) {
+    const xcb_atom_t property = intern_atom(connection, "AT_SPI_BUS", true);
+    if (property == XCB_ATOM_NONE) {
+        return false;
+    }
+    xcb_get_property_reply_t *reply = xcb_get_property_reply(connection,
+        xcb_get_property(connection, false, root, property, XCB_GET_PROPERTY_TYPE_ANY, 0, 0), NULL);
+    const bool advertised = reply && reply->bytes_after > 0;
+    free(reply);
+    return advertised;
+}
+
+static bool accessibility_requires_gtk(xcb_connection_t *connection, xcb_window_t root, const char *gtk)
+{
+    if (!has_accessibility_bus(connection, root)) {
         return false;
     }
 
     // Keep the session bus libraries in a short-lived child.
     const pid_t child = fork();
     if (child == 0) {
-        close(ConnectionNumber(display));
+        close(xcb_get_file_descriptor(connection));
         execl(gtk, gtk, "--accessibility-inactive", (char *)NULL);
         _exit(1);
     }
@@ -115,36 +122,49 @@ static bool accessibility_requires_gtk(Display *display, const char *gtk)
 
 static void fill(Welcome *w, int x, int y, int width, int height, int radius, enum Color color)
 {
-    XSetForeground(w->display, w->gc, w->colors[color]);
+    xcb_change_gc(w->connection, w->gc, XCB_GC_FOREGROUND, &w->colors[color]);
+    xcb_rectangle_t rectangles[2] = { { x, y + radius, width, height - 2 * radius } };
     if (radius) {
         const int diameter = 2 * radius;
-        XArc corners[] = {
+        const xcb_arc_t corners[] = {
             { x, y, diameter, diameter, 90 * 64, 90 * 64 },
             { x + width - diameter, y, diameter, diameter, 0, 90 * 64 },
             { x, y + height - diameter, diameter, diameter, 180 * 64, 90 * 64 },
             { x + width - diameter, y + height - diameter, diameter, diameter, 270 * 64, 90 * 64 },
         };
-        XFillArcs(w->display, w->window, w->gc, corners, 4);
-        XFillRectangle(w->display, w->window, w->gc, x + radius, y, width - diameter, height);
+        xcb_poly_fill_arc(w->connection, w->window, w->gc, 4, corners);
+        rectangles[1] = (xcb_rectangle_t){ x + radius, y, width - diameter, height };
     }
-    XFillRectangle(w->display, w->window, w->gc, x, y + radius, width, height - 2 * radius);
+    xcb_poly_fill_rectangle(w->connection, w->window, w->gc, radius ? 2 : 1, rectangles);
 }
 
-static void label(Welcome *w, XFontStruct *font, int center, int baseline,
+static int text_width(const Font *font, const char *value)
+{
+    int width = 0;
+    for (const unsigned char *c = (const unsigned char *)value; *c; ++c) {
+        width += font->widths[*c & 0x7f];
+    }
+    return width;
+}
+
+static void label(Welcome *w, const Font *font, int center, int baseline,
                   const char *value, enum Color color)
 {
-    const int length = (int)strlen(value);
-    const int x = center - XTextWidth(font, value, length) / 2;
-    XSetFont(w->display, w->gc, font->fid);
-    XSetForeground(w->display, w->gc, w->colors[color]);
-    XDrawString(w->display, w->window, w->gc, x, baseline, value, length);
+    const size_t length = strlen(value);
+    const int x = center - text_width(font, value) / 2;
+    const uint32_t values[] = { w->colors[color], font->id };
+    xcb_change_gc(w->connection, w->gc, XCB_GC_FOREGROUND | XCB_GC_FONT, values);
+    // A PolyText8 item starts with its character count and horizontal offset.
+    uint8_t item[2 + 254] = { length, 0 };
+    memcpy(item + 2, value, length);
+    xcb_poly_text_8(w->connection, w->window, w->gc, x, baseline, length + 2, item);
 }
 
 static void draw_footer(Welcome *w)
 {
-    const int width = XTextWidth(w->text, w->resources, (int)strlen(w->resources));
+    const int width = text_width(&w->text, w->resources);
     fill(w, 0, w->height - 34, w->width, 34, 0, BACKGROUND);
-    label(w, w->text, w->width - 16 - width / 2, w->height - 16, w->resources, MUTED);
+    label(w, &w->text, w->width - 16 - width / 2, w->height - 16, w->resources, MUTED);
 }
 
 static void draw(Welcome *w)
@@ -159,16 +179,16 @@ static void draw(Welcome *w)
     fill(w, 0, 0, w->width, w->height, 0, BACKGROUND);
     fill(w, x, y, width, 184, 14, BORDER);
     fill(w, x + 1, y + 1, width - 2, 182, 13, CARD);
-    label(w, w->title, center, y + 51, "No model loaded", TEXT);
-    label(w, w->text, center, y + 78, "Load a local model to start a conversation.", MUTED);
+    label(w, &w->title, center, y + 51, "No model loaded", TEXT);
+    label(w, &w->text, center, y + 78, "Load a local model to start a conversation.", MUTED);
     fill(w, w->button_x, w->button_y, BUTTON_WIDTH, BUTTON_HEIGHT, 8,
          w->focused && !w->picker ? FOCUS : BORDER);
     fill(w, w->button_x + 1, w->button_y + 1, BUTTON_WIDTH - 2, BUTTON_HEIGHT - 2, 7,
          w->picker ? CARD : w->hover ? HOVER : BUTTON);
-    label(w, w->text, center, w->button_y + 27,
+    label(w, &w->text, center, w->button_y + 27,
           w->picker ? "Selecting a model..." : "Choose a GGUF model", TEXT);
     if (w->picker_failed) {
-        label(w, w->text, center, y + 170, "Could not open the model chooser. Try again.", ERROR);
+        label(w, &w->text, center, y + 170, "Could not open the model chooser. Try again.", ERROR);
     }
     draw_footer(w);
 }
@@ -179,26 +199,48 @@ static int64_t microseconds(clockid_t clock)
     return clock_gettime(clock, &t) == 0 ? (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000 : 0;
 }
 
-static void update_resources(Welcome *w, int64_t elapsed, int64_t cpu_time)
+static unsigned long resident_kib(void)
 {
-    unsigned long rss = 0;
-    FILE *maps = fopen("/proc/self/smaps_rollup", "r");
-    if (maps) {
-        char header[256];
-        if (fgets(header, sizeof(header), maps) && fscanf(maps, "Rss: %lu", &rss) != 1) {
-            rss = 0;
-        }
-        fclose(maps);
+    const int fd = open("/proc/self/smaps_rollup", O_RDONLY | O_CLOEXEC);
+    if (fd == -1) {
+        return 0;
     }
+    char buffer[256];
+    const ssize_t length = read(fd, buffer, sizeof(buffer) - 1);
+    close(fd);
+    if (length <= 0) {
+        return 0;
+    }
+    buffer[length] = '\0';
+    const char *line = strchr(buffer, '\n');
+    const char field[] = "\nRss:";
+    if (!line || strncmp(line, field, sizeof(field) - 1) != 0 ||
+        !strchr(line + 1, '\n')) {
+        return 0;
+    }
+    return strtoul(line + sizeof(field) - 1, NULL, 10);
+}
+
+static bool update_resources(Welcome *w, int64_t elapsed, int64_t cpu_time)
+{
+    const unsigned long rss = resident_kib();
     char ram[32] = "RAM --";
     if (rss) {
-        snprintf(ram, sizeof(ram), "RAM %.1f MiB", rss / 1024.0);
+        const unsigned long tenths = (rss * 10 + 512) / 1024;
+        snprintf(ram, sizeof(ram), "RAM %lu.%lu MiB", tenths / 10, tenths % 10);
     }
+    char resources[sizeof(w->resources)];
     if (elapsed > 0) {
-        snprintf(w->resources, sizeof(w->resources), "%s   CPU %.0f%%", ram, 100.0 * cpu_time / elapsed);
+        const int percent = (int)((100 * cpu_time + elapsed / 2) / elapsed);
+        snprintf(resources, sizeof(resources), "%s   CPU %d%%", ram, percent);
     } else {
-        snprintf(w->resources, sizeof(w->resources), "%s", ram);
+        snprintf(resources, sizeof(resources), "%s", ram);
     }
+    if (strcmp(w->resources, resources) == 0) {
+        return false;
+    }
+    strcpy(w->resources, resources);
+    return true;
 }
 
 static bool on_button(const Welcome *w, int x, int y)
@@ -223,7 +265,7 @@ static void start_picker(Welcome *w, const char *gtk)
             _exit(1);
         }
         char window[32], fd[16];
-        snprintf(window, sizeof(window), "%lu", w->window);
+        snprintf(window, sizeof(window), "%lu", (unsigned long)w->window);
         snprintf(fd, sizeof(fd), "%d", result[1]);
         execl(gtk, gtk, "--pick-for", window, fd, (char *)NULL);
         perror(gtk);
@@ -272,61 +314,78 @@ static void read_model(Welcome *w, const char *gtk)
     draw(w);
 }
 
-static bool handle_event(Welcome *w, XEvent *event, Atom protocols, Atom close_window, const char *gtk)
+static bool activates_button(Welcome *w, const xcb_key_press_event_t *event)
+{
+    if (event->state & (XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_1 | XCB_MOD_MASK_4)) {
+        return false;
+    }
+    xcb_get_keyboard_mapping_reply_t *reply = xcb_get_keyboard_mapping_reply(w->connection,
+        xcb_get_keyboard_mapping(w->connection, event->detail, 1), NULL);
+    const xcb_keysym_t key = reply && reply->keysyms_per_keycode ?
+                           xcb_get_keyboard_mapping_keysyms(reply)[0] : XCB_NO_SYMBOL;
+    free(reply);
+    return key == XK_Return || key == XK_KP_Enter || key == XK_space;
+}
+
+static bool handle_event(Welcome *w, const xcb_generic_event_t *event, const char *gtk)
 {
     bool open = false;
-    switch (event->type) {
-    case ClientMessage:
-        return event->xclient.message_type != protocols || event->xclient.format != 32 ||
-               (Atom)event->xclient.data.l[0] != close_window;
-    case DestroyNotify:
+    const uint8_t type = event->response_type & 0x7f;
+    switch (type) {
+    case XCB_CLIENT_MESSAGE: {
+        const xcb_client_message_event_t *message = (const void *)event;
+        return message->type != w->protocols || message->format != 32 ||
+               message->data.data32[0] != w->close_window;
+    }
+    case XCB_DESTROY_NOTIFY:
         return false;
-    case MappingNotify:
-        XRefreshKeyboardMapping(&event->xmapping);
-        return true;
-    case ConfigureNotify:
-        w->width = event->xconfigure.width;
-        w->height = event->xconfigure.height;
+    case XCB_CONFIGURE_NOTIFY: {
+        const xcb_configure_notify_event_t *configure = (const void *)event;
+        w->width = configure->width;
+        w->height = configure->height;
         break;
-    case Expose:
-        if (event->xexpose.count) {
+    }
+    case XCB_EXPOSE:
+        if (((const xcb_expose_event_t *)event)->count) {
             return true;
         }
         break;
-    case FocusIn:
-    case FocusOut:
-        w->focused = event->type == FocusIn;
+    case XCB_FOCUS_IN:
+    case XCB_FOCUS_OUT:
+        w->focused = type == XCB_FOCUS_IN;
         w->pressed = false;
         break;
-    case MotionNotify: {
-        const bool hover = on_button(w, event->xmotion.x, event->xmotion.y);
+    case XCB_MOTION_NOTIFY: {
+        const xcb_motion_notify_event_t *motion = (const void *)event;
+        const bool hover = on_button(w, motion->event_x, motion->event_y);
         if (hover == w->hover) {
             return true;
         }
         w->hover = hover;
         break;
     }
-    case LeaveNotify:
+    case XCB_LEAVE_NOTIFY:
         w->hover = false;
         break;
-    case ButtonPress:
-        w->pressed = event->xbutton.button == Button1 &&
-                     on_button(w, event->xbutton.x, event->xbutton.y);
+    case XCB_BUTTON_PRESS: {
+        const xcb_button_press_event_t *button = (const void *)event;
+        w->pressed = button->detail == XCB_BUTTON_INDEX_1 &&
+                     on_button(w, button->event_x, button->event_y);
         return true;
-    case ButtonRelease:
-        open = w->pressed && event->xbutton.button == Button1 &&
-               on_button(w, event->xbutton.x, event->xbutton.y);
+    }
+    case XCB_BUTTON_RELEASE: {
+        const xcb_button_release_event_t *button = (const void *)event;
+        open = w->pressed && button->detail == XCB_BUTTON_INDEX_1 &&
+               on_button(w, button->event_x, button->event_y);
         w->pressed = false;
         break;
-    case KeyPress: {
-        const KeySym key = XLookupKeysym(&event->xkey, 0);
-        open = !(event->xkey.state & (ControlMask | Mod1Mask | Mod4Mask)) &&
-               (key == XK_Return || key == XK_KP_Enter || key == XK_space);
+    }
+    case XCB_KEY_PRESS:
+        open = activates_button(w, (const void *)event);
         if (!open) {
             return true;
         }
         break;
-    }
     default:
         return true;
     }
@@ -337,79 +396,152 @@ static bool handle_event(Welcome *w, XEvent *event, Atom protocols, Atom close_w
     return true;
 }
 
-static int show_welcome(Display *display, const char *gtk)
+static const xcb_charinfo_t *font_glyph(const xcb_query_font_reply_t *font, uint16_t glyph)
 {
-    Welcome w = { .display = display, .width = 800, .height = 560, .result_fd = -1 };
-    w.title = XLoadQueryFont(display, "-*-helvetica-bold-r-normal--24-*-*-*-*-*-iso8859-1");
-    w.text = XLoadQueryFont(display, "-*-helvetica-medium-r-normal--14-*-*-*-*-*-iso8859-1");
-    if (!w.text) {
-        w.text = XLoadQueryFont(display, "fixed");
+    const unsigned int row = glyph >> 8;
+    const unsigned int column = glyph & 255;
+    if (row < font->min_byte1 || row > font->max_byte1 ||
+        column < font->min_char_or_byte2 || column > font->max_char_or_byte2) {
+        return NULL;
     }
-    if (!w.title) {
-        w.title = XLoadQueryFont(display, "10x20");
+    const size_t columns = font->max_char_or_byte2 - font->min_char_or_byte2 + 1;
+    const size_t index = (row - font->min_byte1) * columns + column - font->min_char_or_byte2;
+    if (index >= font->char_infos_len) {
+        return NULL;
     }
-    if (!w.title) {
-        w.title = w.text;
-    }
-    if (!w.text || fcntl(ConnectionNumber(display), F_SETFD, FD_CLOEXEC) == -1) {
-        return 1;
-    }
+    const xcb_charinfo_t *info = &xcb_query_font_char_infos(font)[index];
+    const xcb_charinfo_t missing = { 0 };
+    return font->all_chars_exist || memcmp(info, &missing, sizeof(missing)) != 0 ? info : NULL;
+}
 
-    const int screen = DefaultScreen(display);
-    const Window root = RootWindow(display, screen);
+static bool load_font(xcb_connection_t *connection, Font *font, const char *name)
+{
+    const xcb_font_t id = xcb_generate_id(connection);
+    xcb_generic_error_t *error = xcb_request_check(connection,
+        xcb_open_font_checked(connection, id, strlen(name), name));
+    if (error) {
+        free(error);
+        return false;
+    }
+    xcb_query_font_reply_t *reply = xcb_query_font_reply(connection, xcb_query_font(connection, id), NULL);
+    if (!reply) {
+        xcb_close_font(connection, id);
+        return false;
+    }
+    const xcb_charinfo_t *fallback = reply->char_infos_len ?
+        font_glyph(reply, reply->default_char) : &reply->min_bounds;
+    for (size_t i = 0; i < sizeof(font->widths) / sizeof(font->widths[0]); ++i) {
+        const xcb_charinfo_t *info = font_glyph(reply, i);
+        if (!info) {
+            info = fallback;
+        }
+        font->widths[i] = info ? info->character_width : 0;
+    }
+    font->id = id;
+    free(reply);
+    return true;
+}
+
+static void allocate_colors(Welcome *w, const xcb_screen_t *screen)
+{
     const unsigned int rgb[] = {
         0x101010, 0x1b1d20, 0x373b42, 0xf1f2f4, 0xc0c2c6, 0x234778, 0x2c548b, 0x8db5e9, 0xf0aa9d,
     };
+    xcb_alloc_color_cookie_t pending[ERROR + 1];
     for (size_t i = 0; i < sizeof(rgb) / sizeof(rgb[0]); ++i) {
-        XColor color = {
-            .red = ((rgb[i] >> 16) & 255) * 257,
-            .green = ((rgb[i] >> 8) & 255) * 257,
-            .blue = (rgb[i] & 255) * 257,
-        };
-        w.colors[i] = XAllocColor(display, DefaultColormap(display, screen), &color) ?
-                      color.pixel : i < TEXT ? BlackPixel(display, screen) : WhitePixel(display, screen);
+        pending[i] = xcb_alloc_color(w->connection, screen->default_colormap,
+            ((rgb[i] >> 16) & 255) * 257, ((rgb[i] >> 8) & 255) * 257, (rgb[i] & 255) * 257);
     }
-    w.window = XCreateSimpleWindow(display, root, 0, 0, w.width, w.height, 0, 0, w.colors[BACKGROUND]);
-    w.gc = XCreateGC(display, w.window, 0, NULL);
-    XStoreName(display, w.window, "Mini Inference");
-    XClassHint identity = { .res_name = "mini-inference", .res_class = "Mini-inference" };
-    XSetClassHint(display, w.window, &identity);
-    const unsigned long pid = (unsigned long)getpid();
-    XChangeProperty(display, w.window, XInternAtom(display, "_NET_WM_PID", False),
-                    XA_CARDINAL, 32, PropModeReplace, (const unsigned char *)&pid, 1);
-    XSizeHints size = { .flags = PMinSize, .min_width = 340, .min_height = 256 };
-    XSetWMNormalHints(display, w.window, &size);
-    const Atom protocols = XInternAtom(display, "WM_PROTOCOLS", False);
-    Atom close_window = XInternAtom(display, "WM_DELETE_WINDOW", False);
-    XSetWMProtocols(display, w.window, &close_window, 1);
-    XSelectInput(display, w.window, ExposureMask | StructureNotifyMask | FocusChangeMask |
-                 KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask);
-    XMapWindow(display, w.window);
+    for (size_t i = 0; i < sizeof(rgb) / sizeof(rgb[0]); ++i) {
+        xcb_alloc_color_reply_t *reply = xcb_alloc_color_reply(w->connection, pending[i], NULL);
+        w->colors[i] = reply ? reply->pixel : i < TEXT ? screen->black_pixel : screen->white_pixel;
+        free(reply);
+    }
+}
+
+static bool configure_window(Welcome *w, const xcb_screen_t *screen)
+{
+    xcb_connection_t *connection = w->connection;
+    const uint32_t event_mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY |
+        XCB_EVENT_MASK_FOCUS_CHANGE | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_BUTTON_PRESS |
+        XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW;
+    const uint32_t values[] = { w->colors[BACKGROUND], event_mask };
+    w->window = xcb_generate_id(connection);
+    xcb_create_window(connection, XCB_COPY_FROM_PARENT, w->window, screen->root,
+        0, 0, w->width, w->height, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual,
+        XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, values);
+    w->gc = xcb_generate_id(connection);
+    xcb_create_gc(connection, w->gc, w->window, 0, NULL);
+
+    const char title[] = "Mini Inference";
+    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, w->window,
+        XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, sizeof(title) - 1, title);
+    const char identity[] = "mini-inference\0Mini-inference";
+    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, w->window,
+        XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8, sizeof(identity), identity);
+    const uint32_t pid = getpid();
+    const xcb_atom_t pid_atom = intern_atom(connection, "_NET_WM_PID", false);
+    w->protocols = intern_atom(connection, "WM_PROTOCOLS", false);
+    w->close_window = intern_atom(connection, "WM_DELETE_WINDOW", false);
+    if (!pid_atom || !w->protocols || !w->close_window) {
+        return false;
+    }
+    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, w->window,
+        pid_atom, XCB_ATOM_CARDINAL, 32, 1, &pid);
+    // ICCCM WM_SIZE_HINTS uses 18 words, with flags, minimum width and minimum height at 0, 5 and 6.
+    const uint32_t size[18] = { [0] = 1 << 4, [5] = 340, [6] = 256 };
+    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, w->window,
+        XCB_ATOM_WM_NORMAL_HINTS, XCB_ATOM_WM_SIZE_HINTS, 32, sizeof(size) / sizeof(size[0]), size);
+    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, w->window,
+        w->protocols, XCB_ATOM_ATOM, 32, 1, &w->close_window);
+    xcb_generic_error_t *error = xcb_request_check(connection, xcb_map_window_checked(connection, w->window));
+    const bool mapped = !error && !xcb_connection_has_error(connection);
+    free(error);
+    return mapped;
+}
+
+static int show_welcome(xcb_connection_t *connection, const xcb_screen_t *screen, const char *gtk)
+{
+    Welcome w = { .connection = connection, .width = 800, .height = 560, .result_fd = -1 };
+    if (!load_font(connection, &w.text, "-*-helvetica-medium-r-normal--14-*-*-*-*-*-iso8859-1") &&
+        !load_font(connection, &w.text, "fixed")) {
+        return 1;
+    }
+    if (!load_font(connection, &w.title, "-*-helvetica-bold-r-normal--24-*-*-*-*-*-iso8859-1") &&
+        !load_font(connection, &w.title, "10x20")) {
+        w.title = w.text;
+    }
+
+    allocate_colors(&w, screen);
+    if (!configure_window(&w, screen)) {
+        return 1;
+    }
     update_resources(&w, 0, 0);
 
     int64_t last_wall = microseconds(CLOCK_MONOTONIC);
     int64_t last_cpu = microseconds(CLOCK_PROCESS_CPUTIME_ID);
     bool running = true;
     while (running) {
-        while (running && XPending(display)) {
-            XEvent event;
-            XNextEvent(display, &event);
-            running = handle_event(&w, &event, protocols, close_window, gtk);
+        xcb_generic_event_t *event;
+        while (running && (event = xcb_poll_for_event(connection))) {
+            running = handle_event(&w, event, gtk);
+            free(event);
         }
-        if (!running) {
+        if (!running || xcb_connection_has_error(connection)) {
             break;
         }
         const int64_t wall = microseconds(CLOCK_MONOTONIC);
         if (wall - last_wall >= 1000000) {
             const int64_t cpu = microseconds(CLOCK_PROCESS_CPUTIME_ID);
-            update_resources(&w, wall - last_wall, cpu - last_cpu);
+            if (update_resources(&w, wall - last_wall, cpu - last_cpu)) {
+                draw_footer(&w);
+            }
             last_wall = wall;
             last_cpu = cpu;
-            draw_footer(&w);
         }
-        XFlush(display);
+        xcb_flush(connection);
         struct pollfd fds[] = {
-            { .fd = ConnectionNumber(display), .events = POLLIN },
+            { .fd = xcb_get_file_descriptor(connection), .events = POLLIN },
             { .fd = w.result_fd, .events = POLLIN },
         };
         const int timeout = (int)((1000000 - (wall - last_wall) + 999) / 1000);
@@ -426,12 +558,6 @@ static int show_welcome(Display *display, const char *gtk)
         reap_picker(&w);
         close(w.result_fd);
     }
-    if (w.title != w.text) {
-        XFreeFont(display, w.title);
-    }
-    XFreeFont(display, w.text);
-    XFreeGC(display, w.gc);
-    XCloseDisplay(display);
     return 0;
 }
 
@@ -446,14 +572,24 @@ int main(int argc, char **argv)
         fputs("Cannot find mini-inference-gtk beside the executable.\n", stderr);
         return 1;
     }
-    Display *display = prefer_gtk() ? NULL : XOpenDisplay(NULL);
-    if (display && !accessibility_requires_gtk(display, gtk)) {
-        if (show_welcome(display, gtk) == 0) {
+    if (!prefer_gtk()) {
+        int screen_index;
+        xcb_connection_t *connection = xcb_connect(NULL, &screen_index);
+        int status = 1;
+        if (!xcb_connection_has_error(connection) &&
+            fcntl(xcb_get_file_descriptor(connection), F_SETFD, FD_CLOEXEC) != -1) {
+            xcb_screen_iterator_t screen = xcb_setup_roots_iterator(xcb_get_setup(connection));
+            for (int i = 0; i < screen_index && screen.rem; ++i) {
+                xcb_screen_next(&screen);
+            }
+            if (screen.rem && !accessibility_requires_gtk(connection, screen.data->root, gtk)) {
+                status = show_welcome(connection, screen.data, gtk);
+            }
+        }
+        xcb_disconnect(connection);
+        if (status == 0) {
             return 0;
         }
-    }
-    if (display) {
-        XCloseDisplay(display);
     }
     execl(gtk, gtk, (char *)NULL);
     perror(gtk);

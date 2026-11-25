@@ -17,7 +17,7 @@
 
 The GTK module, terminal chat and benchmark use the same C11 `mini-engine`
 target. With `MINI_GUI=ON` and X11 support available at build time,
-`mini-inference` opens an X11 welcome window. It runs the adjacent
+`mini-inference` draws its welcome window with XCB. It runs the adjacent
 `mini-inference-gtk` in a child process for the first file selection.
 The picker returns the selected path over a pipe. On acceptance the
 launcher replaces itself with the GTK chat under the same PID. On a

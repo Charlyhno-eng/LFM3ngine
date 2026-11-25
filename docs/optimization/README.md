@@ -10,7 +10,7 @@ provide an exploratory result, the record preserves the available detail.
 
 | Area | Results and decisions |
 | --- | --- |
-| Graphical idle memory | [X11 welcome screen](#x11-welcome-before-gtk) · [Initial GTK startup reductions](#gtk-startup-without-a-model) |
+| Graphical idle memory | [XCB welcome screen](#xcb-welcome-screen) · [X11 resource sampling](#x11-welcome-resource-sampling) · [Original Xlib welcome screen](#x11-welcome-before-gtk) · [Initial GTK startup reductions](#gtk-startup-without-a-model) |
 | Local model selection | [Five GGUF compatibility checks and paired decode measurements](#local-model-selection) |
 | November 25 decode experiments | [Prompt lookup, projection layouts, and runtime trials](decode-2026-11-25.md) |
 | Output projection | [Striped layout and grouped verification](#striped-output-projection-and-five-row-verification) · [Shortlist and exact kernel alternatives](#output-shortlist-and-exact-ternary-kernel-trials) |
@@ -21,7 +21,7 @@ provide an exploratory result, the record preserves the available detail.
 
 ### X11 welcome before GTK
 
-The X11 welcome screen draws with Xlib and the X server's fonts. The first
+The original X11 welcome screen drew with Xlib and the X server's fonts. The first
 model chooser runs in a child process. Canceling closes that process and
 leaves the launcher running. Accepting replaces the launcher with the GTK
 chat under the same PID. Wayland and detected accessibility settings use
@@ -79,6 +79,68 @@ The updated launcher had no child process or GTK mapping when sampled.
 An isolated Xvfb test verified GTK startup with either accessibility flag
 enabled and with the explicit GTK override. Below 3 MiB RSS, the launcher
 also opened and canceled the chooser, then handed off to GTK on selection.
+
+#### X11 welcome resource sampling
+
+Read the RSS line from `/proc/self/smaps_rollup` into a stack buffer and
+format the RAM and CPU values with integer arithmetic. Redraw the resource
+footer when its text changes. Keep these changes.
+
+Five alternating pairs of Release IK launches on the i7-1195G7 under
+KWin/X11 compared commit `b7e29d3` with the updated launcher. The AT-SPI
+property was present. Each sample came from `/proc/PID/smaps_rollup` three
+seconds after launch, before opening the chooser. No sample had a child
+process, GTK, the engine module or a model loaded.
+
+| Metric | Reference median (KiB) | Updated median (KiB) |
+| --- | ---: | ---: |
+| RSS | 2,832 | 2,804 |
+| PSS | 346 | 355 |
+| Private resident pages | 284 | 288 |
+
+RSS ranged from 2,804 to 2,892 KiB on the reference and from 2,740 to
+2,828 KiB on the updated build. Median RSS fell by 1%. The PSS and private
+memory ranges overlapped. A separate exploratory trial replaced `snprintf`
+with a small decimal formatter. In two runs per build at 1.4 seconds,
+RSS was 2,728–2,752 KiB with `snprintf` and 2,736–2,804 KiB with the
+formatter. Keep `snprintf`.
+
+A Xephyr/Metacity smoke test covered keyboard activation and cancellation
+of the chooser, closing the welcome window, and the explicit GTK override.
+
+#### XCB welcome screen
+
+The X11 launcher uses XCB for drawing, event handling and window manager
+properties. It still uses the X server's fonts and asks for the current
+key mapping on keyboard activation. Keep the dynamically linked XCB launcher.
+
+Five alternating pairs of Release IK launches on the i7-1195G7 under
+KWin/X11 compared Xlib with the resource sampling change above against XCB.
+The AT-SPI property was present and both flags were false. Each sample came
+from `/proc/PID/smaps_rollup` three seconds after launch, before opening the
+chooser. No sample had a child process, GTK, the engine module or a model
+loaded.
+
+| Metric | Xlib median (KiB) | XCB median (KiB) |
+| --- | ---: | ---: |
+| RSS | 2,776 | 2,236 |
+| PSS | 347 | 264 |
+| Private resident pages | 284 | 216 |
+
+RSS fell by 19.5%. It ranged from 2,748 to 2,820 KiB with Xlib and from
+2,228 to 2,240 KiB with XCB.
+
+Three further alternating pairs compared dynamic XCB with a fully static
+prototype built with `-Os`, section garbage collection and glibc. Static
+linking lowered median RSS from 2,240 to 1,056 KiB and raised median PSS
+from 274 to 1,052 KiB. The static executable was 1.04 MiB. Keep the
+26 KiB dynamic executable for its lower proportional and private memory.
+
+Xephyr/Metacity checks covered mouse and keyboard activation, cancellation,
+selection of a GGUF path with spaces, GTK handoff under the same PID,
+engine module loading and window-manager close. An isolated session bus
+verified GTK startup with each accessibility flag enabled. The Xlib and
+XCB welcome screenshots were pixel-identical above the resource footer.
 
 ### GTK startup without a model
 
