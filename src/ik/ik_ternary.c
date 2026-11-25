@@ -15,7 +15,7 @@
 enum {
     TERNARY_ROWS = 64,
     TERNARY_BATCH = 2,
-    TERNARY_MAX_BATCH = 3,
+    TERNARY_MAX_BATCH = 5,
     TRITS_PER_CODE = 5,
     TERNARY_GROUPS = (MINI_TERNARY_BLOCK + TRITS_PER_CODE - 1) / TRITS_PER_CODE,
     ENCODE_BITS = 2 * TRITS_PER_CODE,
@@ -435,14 +435,14 @@ TERNARY_SIMD void mini_ternary_matmul(const struct ggml_tensor *weights, const v
         return;
     }
 
-    int64_t token = 0;
-    // Prompt verification evaluates five rows. Stream the weights twice
-    // by processing three rows together before the existing two-row group.
-    if (tokens == TERNARY_MAX_BATCH + TERNARY_BATCH) {
+    // Prompt verification evaluates five rows. Share each weight load
+    // and sign mask across all five rows.
+    if (tokens == TERNARY_MAX_BATCH) {
         matmul_tile_range(weights, input, input_stride, output, output_stride,
                           begin, end, TERNARY_MAX_BATCH);
-        token = TERNARY_MAX_BATCH;
+        return;
     }
+    int64_t token = 0;
     for (; tokens - token >= TERNARY_BATCH; token += TERNARY_BATCH) {
         matmul_tile_range(weights, (const char *)input + token * input_stride, input_stride,
                           (char *)output + token * output_stride, output_stride, begin, end, TERNARY_BATCH);

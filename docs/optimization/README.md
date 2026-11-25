@@ -10,6 +10,7 @@ provide an exploratory result, the record preserves the available detail.
 
 | Area | Results and decisions |
 | --- | --- |
+| November 25 decode experiments | [Prompt lookup, projection layouts, and runtime trials](decode-2026-11-25.md) |
 | Output projection | [Striped layout and grouped verification](#striped-output-projection-and-five-row-verification) · [Shortlist and exact kernel alternatives](#output-shortlist-and-exact-ternary-kernel-trials) |
 | Decode kernels | [Recurrent state and SIMD variants](#decode-kernels-and-recurrent-state) · [Signed Hadamard](#fusing-signs-into-the-cpu-hadamard-rotation) · [Lookup unrolling and huge pages](#cpu-lookup-loop-and-ram-page-size-trials) |
 | Speculation | [Conversation prompt lookup](#verifying-multiple-tokens-per-cpu-pass) · [External draft table](#small-draft-predictor-for-open-ended-chat) |

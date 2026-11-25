@@ -419,8 +419,13 @@ static bool begin_window(MiniEngine *engine, VerifyWindow *window)
         window->input[0] = engine->pending;
         memcpy(window->input + 1, history + i + MATCH_LENGTH,
                (VERIFY_WIDTH - 1) * sizeof(*history));
-        const int mode = llama_spec_ckpt_init(engine->context, LLAMA_SPEC_CKPT_CPU, VERIFY_WIDTH);
-        if (mode != LLAMA_SPEC_CKPT_CPU || !llama_spec_ckpt_save(engine->context, 0)) {
+        // IK's backend-local shadow can copy recurrent tensors directly on CPU.
+        int mode = llama_spec_ckpt_init(engine->context, LLAMA_SPEC_CKPT_GPU_FALLBACK, VERIFY_WIDTH);
+        if (mode == LLAMA_SPEC_CKPT_NONE) {
+            mode = llama_spec_ckpt_init(engine->context, LLAMA_SPEC_CKPT_CPU, VERIFY_WIDTH);
+        }
+        if ((mode != LLAMA_SPEC_CKPT_GPU_FALLBACK && mode != LLAMA_SPEC_CKPT_CPU) ||
+            !llama_spec_ckpt_save(engine->context, 0)) {
             llama_spec_ckpt_discard(engine->context);
             return true;
         }

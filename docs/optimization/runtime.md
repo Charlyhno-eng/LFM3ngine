@@ -31,11 +31,13 @@ terminal conversations. This accelerates editing, copying and responses that reu
 long passages from the conversation. When the latest five token IDs match
 an earlier passage, Bonsai evaluates the pending token and four candidate
 successors in one batch. The normal sampler selects each output token from
-the corresponding Bonsai logits. The compact CPU projections process the five
-rows in groups of three and two, streaming the packed weights in two passes.
-On a mismatch the engine restores the CPU checkpoint, replays the accepted
-inputs and continues with the selected token.
-The engine also allocates a token history and additional verification buffers.
+the corresponding Bonsai logits. The compact CPU projections reuse each
+weight load and sign mask across all five rows in a single pass.
+On a mismatch the engine restores the recurrent state, replays the accepted
+inputs and continues with the selected token. IK copies the recurrent tensors
+into backend-local checkpoint buffers. The serialized CPU checkpoint is
+available if allocating those buffers fails. The engine also allocates a
+token history and additional verification buffers.
 
 ## Output shortlist
 
