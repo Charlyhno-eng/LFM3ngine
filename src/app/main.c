@@ -1,16 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "engine.h"
 #include "options.h"
-
-#include <stdio.h>
-#ifdef MINI_GUI
-#include "gui.h"
-#else
 #include "terminal_io.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-#endif
 
 int main(int argc, char **argv)
 {
@@ -23,9 +18,6 @@ int main(int argc, char **argv)
         .max_tokens = DEFAULT_MAX_TOKENS,
         .seed = UINT32_MAX,
     };
-#ifdef MINI_GUI
-    return mini_gui(&options);
-#else
     char *path = NULL;
     size_t path_capacity = 0;
     const bool interactive = isatty(STDIN_FILENO);
@@ -75,5 +67,4 @@ int main(int argc, char **argv)
     free(question);
     mini_close(engine);
     return status;
-#endif
 }

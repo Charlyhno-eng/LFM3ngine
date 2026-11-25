@@ -2,7 +2,9 @@
 
 | Location | Responsibility |
 | --- | --- |
-| `src/app/main.c` | Launch the GTK interface or drive the line-oriented terminal chat. |
+| `src/app/welcome_x11.c` | Draw the X11 welcome screen, start the model picker and transfer the process to GTK. |
+| `src/app/gtk_main.c` | Start the GTK chat or handle an initial file-picker request. |
+| `src/app/main.c` | Drive the line-oriented terminal chat. |
 | `src/app/gui.c` | GTK widgets, prompt history, and coordination between the main loop and the engine worker. |
 | `src/app/engine_loader.c`, `src/app/engine_module.*` | Load the GTK build's engine module and provide access to its C API. |
 | `src/app/benchmark.c` | Parse benchmark flags and run a single prompt. |
@@ -13,8 +15,14 @@
 | `tools/bench_decode.py` | Alternate benchmark executables and compare their metrics and outputs. |
 
 The GTK module, terminal chat and benchmark use the same C11 `mini-engine`
-target. With `MINI_GUI=ON`, the GTK executable opens the adjacent engine
-module on demand. The terminal chat and benchmark link the engine directly.
+target. With `MINI_GUI=ON` and X11 support available at build time,
+`mini-inference` opens an X11 welcome window. It runs the adjacent
+`mini-inference-gtk` in a child process for the first file selection.
+The picker returns the selected path over a pipe. On acceptance the
+launcher replaces itself with the GTK chat under the same PID. On a
+Wayland session or when the GTK welcome is requested, it starts GTK
+directly. The GTK executable opens the adjacent engine module on demand.
+The terminal chat and benchmark link the engine directly.
 With `MINI_GUI=OFF`, the chat reads one question per line. `MINI_IK` selects
 the backend independently of the interface. CMake fetches a pinned revision
 of either ik_llama.cpp or Prism llama.cpp. The IK integration writes adapted

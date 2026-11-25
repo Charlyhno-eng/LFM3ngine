@@ -4,6 +4,12 @@
 
 #include <dlfcn.h>
 #include <gtk/gtk.h>
+#ifdef MINI_X11_WELCOME
+#include <gdk/gdkx.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -499,15 +505,8 @@ static void close_chooser(Gui *gui)
     }
 }
 
-static void model_chosen(GtkNativeDialog *dialog, gint response, gpointer data)
+static void load_model(Gui *gui, char *path)
 {
-    Gui *gui = data;
-    char *path = response == GTK_RESPONSE_ACCEPT ?
-                 gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog)) : NULL;
-    close_chooser(gui);
-    if (!path) {
-        return;
-    }
     if (!gui->composer) {
         create_chat(gui);
     }
@@ -539,6 +538,29 @@ static void model_chosen(GtkNativeDialog *dialog, gint response, gpointer data)
     g_mutex_unlock(&gui->lock);
 }
 
+static void model_chosen(GtkNativeDialog *dialog, gint response, gpointer data)
+{
+    Gui *gui = data;
+    char *path = response == GTK_RESPONSE_ACCEPT ?
+                 gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog)) : NULL;
+    close_chooser(gui);
+    if (path) {
+        load_model(gui, path);
+    }
+}
+
+static void add_model_filters(GtkFileChooser *chooser)
+{
+    GtkFileFilter *gguf = gtk_file_filter_new();
+    gtk_file_filter_set_name(gguf, "GGUF models");
+    gtk_file_filter_add_pattern(gguf, "*.[gG][gG][uU][fF]");
+    gtk_file_chooser_add_filter(chooser, gguf);
+    GtkFileFilter *all = gtk_file_filter_new();
+    gtk_file_filter_set_name(all, "All files");
+    gtk_file_filter_add_pattern(all, "*");
+    gtk_file_chooser_add_filter(chooser, all);
+}
+
 static void choose_model(GtkButton *button, gpointer data)
 {
     Gui *gui = data;
@@ -551,14 +573,7 @@ static void choose_model(GtkButton *button, gpointer data)
     gui->chooser = GTK_NATIVE_DIALOG(dialog);
     gtk_native_dialog_set_modal(gui->chooser, true);
     GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
-    GtkFileFilter *gguf = gtk_file_filter_new();
-    gtk_file_filter_set_name(gguf, "GGUF models");
-    gtk_file_filter_add_pattern(gguf, "*.[gG][gG][uU][fF]");
-    gtk_file_chooser_add_filter(chooser, gguf);
-    GtkFileFilter *all = gtk_file_filter_new();
-    gtk_file_filter_set_name(all, "All files");
-    gtk_file_filter_add_pattern(all, "*");
-    gtk_file_chooser_add_filter(chooser, all);
+    add_model_filters(chooser);
     if (gui->model_path) {
         char *directory = g_path_get_dirname(gui->model_path);
         gtk_file_chooser_set_current_folder(chooser, directory);
@@ -567,6 +582,53 @@ static void choose_model(GtkButton *button, gpointer data)
     g_signal_connect(dialog, "response", G_CALLBACK(model_chosen), gui);
     gtk_native_dialog_show(gui->chooser);
 }
+
+#ifdef MINI_X11_WELCOME
+int mini_pick_model(unsigned long parent, int result_fd)
+{
+    if (fcntl(result_fd, F_SETFD, FD_CLOEXEC) == -1) {
+        return 1;
+    }
+    gdk_set_allowed_backends("x11");
+    if (!gtk_init_check(NULL, NULL)) {
+        fputs("Cannot open the X11 model chooser.\n", stderr);
+        return 1;
+    }
+
+    GdkWindow *owner = gdk_x11_window_foreign_new_for_display(gdk_display_get_default(), parent);
+    if (!owner) {
+        return 1;
+    }
+    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", TRUE, NULL);
+    GtkWidget *dialog = gtk_file_chooser_dialog_new("Open GGUF model", NULL,
+        GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Open", GTK_RESPONSE_ACCEPT, NULL);
+    add_model_filters(GTK_FILE_CHOOSER(dialog));
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
+    gtk_window_set_modal(GTK_WINDOW(dialog), true);
+    gtk_window_set_skip_taskbar_hint(GTK_WINDOW(dialog), true);
+    gtk_widget_realize(dialog);
+    gdk_window_set_transient_for(gtk_widget_get_window(dialog), owner);
+
+    const int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    char *path = response == GTK_RESPONSE_ACCEPT ?
+                 gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog)) : NULL;
+    gtk_widget_destroy(dialog);
+    g_object_unref(owner);
+
+    // Write the whole path atomically so the launcher can reap before reading.
+    const size_t length = path ? strlen(path) : 0;
+    ssize_t written = 0;
+    if (length && length < PATH_MAX && length <= PIPE_BUF) {
+        do {
+            written = write(result_fd, path, length);
+        } while (written == -1 && errno == EINTR);
+    }
+    close(result_fd);
+    g_free(path);
+    return written == (ssize_t)length ? 0 : 1;
+}
+#endif
 
 static gboolean navigate_prompt_history(GtkWidget *widget, GdkEventKey *event, gpointer data)
 {
@@ -757,7 +819,7 @@ static void create_welcome(Gui *gui)
     g_signal_connect(gui->choose_model, "clicked", G_CALLBACK(choose_model), gui);
 }
 
-int mini_gui(const MiniOptions *options)
+int mini_gui(const MiniOptions *options, const char *initial_model)
 {
     if (!gtk_init_check(NULL, NULL)) {
         fputs("Display unavailable. Build with MINI_GUI=OFF for terminal mode.\n", stderr);
@@ -808,8 +870,12 @@ int mini_gui(const MiniOptions *options)
     gtk_box_pack_end(GTK_BOX(footer), GTK_WIDGET(gui.ram), false, false, 0);
 
     gtk_widget_show_all(window);
-    show_model_state(&gui, NULL);
-    gtk_widget_grab_focus(gui.choose_model);
+    if (initial_model) {
+        load_model(&gui, g_strdup(initial_model));
+    } else {
+        show_model_state(&gui, NULL);
+        gtk_widget_grab_focus(gui.choose_model);
+    }
     show_resources(&gui);
     const guint resource_timer = g_timeout_add_seconds(1, show_resources, &gui);
 

@@ -5,10 +5,16 @@ access on the first configuration to fetch the selected backend. GTK builds
 also require pkg-config and the GTK 3 development headers. Build commands
 are in the [root README](../README.md).
 
-## GTK chat
+## Graphical chat
 
 Use the launch command in the [root README](../README.md). The welcome screen
-shows **No model loaded**. Click **Choose a GGUF model…** and select a file.
+shows **No model loaded**. Click **Choose a GGUF model** and select a file.
+On X11 the welcome screen opens before GTK. The first file chooser runs
+in a short-lived process, so canceling it returns to the same welcome
+screen. Selecting a file opens the GTK chat. Wayland, detected
+accessibility settings, and explicit `GTK_USE_PORTAL=1` use the GTK welcome
+screen. Set `MINI_GTK_WELCOME=1` to request that welcome screen on X11.
+
 The chat supports Ternary Bonsai 2 and 2.5 and Qwen 3.5 text models with the
 compatible ChatML template. The active filename appears above the conversation.
 
@@ -21,8 +27,9 @@ the error and lets you choose another file.
 
 Up and Down in the input field navigate submitted prompts and restore the draft.
 
-When copying the GTK build, keep `mini-inference-engine.so` beside the
-`mini-inference` executable. The build target generates both files.
+When copying the graphical build, keep `mini-inference-engine.so` and the
+companion `mini-inference-gtk`, if generated, beside `mini-inference`.
+The `mini-inference` build target generates the required files.
 
 ## Response length
 

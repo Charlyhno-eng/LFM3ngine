@@ -10,7 +10,7 @@ provide an exploratory result, the record preserves the available detail.
 
 | Area | Results and decisions |
 | --- | --- |
-| GTK idle memory | [Startup without a model](#gtk-startup-without-a-model) |
+| Graphical idle memory | [X11 welcome screen](#x11-welcome-before-gtk) · [Initial GTK startup reductions](#gtk-startup-without-a-model) |
 | Local model selection | [Five GGUF compatibility checks and paired decode measurements](#local-model-selection) |
 | November 25 decode experiments | [Prompt lookup, projection layouts, and runtime trials](decode-2026-11-25.md) |
 | Output projection | [Striped layout and grouped verification](#striped-output-projection-and-five-row-verification) · [Shortlist and exact kernel alternatives](#output-shortlist-and-exact-ternary-kernel-trials) |
@@ -18,6 +18,42 @@ provide an exploratory result, the record preserves the available detail.
 | Speculation | [Conversation prompt lookup](#verifying-multiple-tokens-per-cpu-pass) · [External draft table](#small-draft-predictor-for-open-ended-chat) |
 | CPU scheduling and packing | [Scheduling under load](#decode-scheduling-under-concurrent-cpu-load) · [Paired prefill](#paired-prefill-and-kernel-experiments) · [Four-worker decode and QKV](#four-worker-decode-compact-qkv-and-memory-bandwidth) · [Compact FFN](#compact-ffn-experiments) |
 | Platform and memory | [Initial CPU, GPU and memory tests](#initial-cpu-gpu-and-memory-measurements) |
+
+### X11 welcome before GTK
+
+The X11 welcome screen draws with Xlib and the X server's fonts. The first
+model chooser runs in a child process. Canceling closes that process and
+leaves the launcher running. Accepting replaces the launcher with the GTK
+chat under the same PID. Wayland and detected accessibility settings use
+the GTK welcome screen.
+
+Five alternating pairs on the i7-1195G7 with KWin/X11 compared Release IK
+builds against `644b9e5`. Each sample came from `/proc/PID/smaps_rollup`
+three seconds after launch, with the chooser unopened. Values are medians
+in MiB.
+
+| Metric | GTK reference | X11 welcome |
+| --- | ---: | ---: |
+| Resident set size (RSS) | 33.36 | 2.75 |
+| Proportional set size (PSS) | 17.21 | 0.42 |
+| Private resident pages | 13.16 | 0.38 |
+
+RSS fell by 91.8%. The reference ranged from 33.15 to 33.42 MiB and the
+updated build ranged from 2.70 to 2.75 MiB. The launcher had one thread
+and no GTK, inference engine or GGUF mapped. In an Xvfb/Metacity test
+its RSS went from 2.71 to 2.77 MiB after opening and canceling the chooser.
+The test also covered mouse and keyboard activation, loading a model from
+a path with spaces, getting a reply and closing the launcher with the
+chooser open. A headless Wayland run confirmed that GTK mapped its
+welcome window through the Wayland compositor.
+
+Two additional five-pair trials compared linker variants on the same X11
+desktop using the same sampling protocol. Statically linking Xlib and
+its X11 dependencies reduced median RSS from 2.69 to 2.40 MiB but raised
+PSS from 0.41 to 0.68 MiB. Linking the entire launcher statically reduced
+RSS from 2.71 to 1.60 MiB and raised PSS from 0.41 to 1.59 MiB. Keep the
+dynamically linked X11 launcher for its lower proportional memory cost
+and 27 KiB executable. The static trial executables were 1.1 and 2.1 MiB.
 
 ### GTK startup without a model
 
