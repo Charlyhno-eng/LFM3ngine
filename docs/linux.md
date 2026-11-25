@@ -7,18 +7,22 @@ are in the [root README](../README.md).
 
 ## GTK chat
 
-Use the launch command in the [root README](../README.md). Click **Open model…**
-and select a local GGUF file from any directory. The chat supports the Ternary
-Bonsai 2 and 2.5 and Qwen 3.5 text models with the compatible ChatML template.
-The selected filename appears in the title bar.
+Use the launch command in the [root README](../README.md). The welcome screen
+shows **No model loaded**. Click **Choose a GGUF model…** and select a file.
+The chat supports Ternary Bonsai 2 and 2.5 and Qwen 3.5 text models with the
+compatible ChatML template. The active filename appears above the conversation.
 
 You can submit a question while the model loads or queue the next question during
 generation. Use **Stop** to end the current response and **New chat** to start a
-fresh conversation. To switch files, use **Open model…** once the chat is idle.
+fresh conversation. To switch files, use **Change model…** once the chat is idle.
 Selecting a model starts a fresh conversation and releases the previous model
-before loading the new one.
+before loading the new one. If a file fails to load, the welcome screen shows
+the error and lets you choose another file.
 
 Up and Down in the input field navigate submitted prompts and restore the draft.
+
+When copying the GTK build, keep `mini-inference-engine.so` beside the
+`mini-inference` executable. The build target generates both files.
 
 ## Response length
 

@@ -12,7 +12,7 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# Keep the application self-contained apart from system libraries and GTK.
+# Bundle the backend without requiring a system installation of llama.cpp.
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries")
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "Build llama.cpp helpers")
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "Build llama.cpp tests")
@@ -26,6 +26,8 @@ set(GGML_METAL OFF CACHE BOOL "Build the Metal backend")
 if(MINI_GUI)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+    # The GTK engine module links the static backend archives.
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
 include(FetchContent)
@@ -76,13 +78,25 @@ endif()
 add_executable(mini-inference src/app/main.c)
 target_compile_options(mini-inference PRIVATE -Wall -Wextra -Wpedantic)
 target_link_options(mini-inference PRIVATE $<$<CONFIG:Release>:LINKER:--strip-all>)
-target_link_libraries(mini-inference PRIVATE mini-engine)
 if(MINI_GUI)
-    target_sources(mini-inference PRIVATE src/app/gui.c)
+    add_library(mini-inference-engine MODULE src/app/engine_module.c)
+    target_link_libraries(mini-inference-engine PRIVATE mini-engine)
+    target_link_options(mini-inference-engine PRIVATE
+        LINKER:--exclude-libs,ALL
+        $<$<CONFIG:Release>:LINKER:--strip-all>)
+    set_target_properties(mini-inference-engine PROPERTIES
+        PREFIX ""
+        LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:mini-inference>")
+
+    add_dependencies(mini-inference mini-inference-engine)
+    target_sources(mini-inference PRIVATE src/app/gui.c src/app/engine_loader.c)
+    target_include_directories(mini-inference PRIVATE src)
+    target_compile_features(mini-inference PRIVATE c_std_11)
     target_compile_definitions(mini-inference PRIVATE MINI_GUI)
-    target_link_libraries(mini-inference PRIVATE PkgConfig::GTK3)
+    target_link_libraries(mini-inference PRIVATE PkgConfig::GTK3 ${CMAKE_DL_LIBS})
 else()
     target_sources(mini-inference PRIVATE src/app/terminal_io.c)
+    target_link_libraries(mini-inference PRIVATE mini-engine)
 endif()
 
 add_executable(mini-inference-bench EXCLUDE_FROM_ALL

@@ -10,6 +10,7 @@ provide an exploratory result, the record preserves the available detail.
 
 | Area | Results and decisions |
 | --- | --- |
+| GTK idle memory | [Startup without a model](#gtk-startup-without-a-model) |
 | Local model selection | [Five GGUF compatibility checks and paired decode measurements](#local-model-selection) |
 | November 25 decode experiments | [Prompt lookup, projection layouts, and runtime trials](decode-2026-11-25.md) |
 | Output projection | [Striped layout and grouped verification](#striped-output-projection-and-five-row-verification) · [Shortlist and exact kernel alternatives](#output-shortlist-and-exact-ternary-kernel-trials) |
@@ -17,6 +18,41 @@ provide an exploratory result, the record preserves the available detail.
 | Speculation | [Conversation prompt lookup](#verifying-multiple-tokens-per-cpu-pass) · [External draft table](#small-draft-predictor-for-open-ended-chat) |
 | CPU scheduling and packing | [Scheduling under load](#decode-scheduling-under-concurrent-cpu-load) · [Paired prefill](#paired-prefill-and-kernel-experiments) · [Four-worker decode and QKV](#four-worker-decode-compact-qkv-and-memory-bandwidth) · [Compact FFN](#compact-ffn-experiments) |
 | Platform and memory | [Initial CPU, GPU and memory tests](#initial-cpu-gpu-and-memory-measurements) |
+
+### GTK startup without a model
+
+The welcome screen defers the transcript, composer, inference worker and
+engine module until a GGUF file is selected. The window manager draws the
+title bar, so GTK avoids loading the desktop theme's SVG title buttons on
+this X11 session. Keep these changes and the native file chooser.
+
+On the i7-1195G7 under KWin/X11, five alternating pairs compared a Release
+IK build of `f75fe98` with the updated build. Each sample came from
+`/proc/PID/smaps_rollup` three seconds after launching a fresh window,
+before opening the chooser. Results are medians in MiB.
+
+| Metric | Reference | Updated |
+| --- | ---: | ---: |
+| Resident set size (RSS) | 45.6 | 33.4 |
+| Proportional set size (PSS) | 15.4 | 9.5 |
+| Private resident pages | 9.7 | 6.4 |
+
+RSS fell by 26.7%. The reference ranged from 45.4 to 45.7 MiB and the
+updated build ranged from 33.4 to 33.5 MiB. The updated process had no
+engine module, GGUF or SVG loader mapped at startup. In a separate paired
+check, after opening and canceling the in-process GTK file chooser, RSS
+was 49.8 MiB on the reference and 47.5 MiB on the updated build. GTK had
+loaded the SVG loader and retained chooser resources in that session.
+With `GTK_USE_PORTAL=1`, the updated build reached 44.9 MiB after canceling
+KDE's portal dialog. Keep the desktop's choice of dialog backend.
+
+Three paired benchmark runs used the Bonsai 2 2B PQ2_0 GGUF, four workers,
+a 4,096-token context and 192 greedy tokens on the Mars prompt. All outputs
+matched. Decode ranged from 21.36 to 29.04 tok/s on the reference and
+22.77 to 28.38 tok/s on the updated build, with medians of 27.92 and 28.29
+tok/s. Median first-token time went from 0.47 to 0.53 s. A separate GTK
+test loaded the five local GGUFs and exercised the queue during loading,
+context reuse, model switching, stopping generation and starting a new chat.
 
 ### Local model selection
 
