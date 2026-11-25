@@ -16,7 +16,7 @@ function(mini_ik_add_patched_source target original contents)
     file(CONFIGURE OUTPUT "${patched}" CONTENT "@contents@" @ONLY)
     set_property(SOURCE "${original}" TARGET_DIRECTORY ${target} PROPERTY HEADER_FILE_ONLY TRUE)
     set_property(SOURCE "${patched}" TARGET_DIRECTORY ${target} APPEND PROPERTY
-        INCLUDE_DIRECTORIES "${directory}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        INCLUDE_DIRECTORIES "${directory}" "${CMAKE_CURRENT_SOURCE_DIR}/src/ik")
     target_sources(${target} PRIVATE "${patched}")
 endfunction()
 
@@ -48,6 +48,7 @@ mini_ik_replace(ggml_code [=[
 #ifdef MINI_TERNARY_WORK_SHARING
     const bool share_tiles = type == MINI_TYPE_PQ2_COMPACT && src1->type == GGML_TYPE_F32 &&
                              nth > 1 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne01 <= INT_MAX &&
+                             !src0->op_params[MINI_OUTPUT_LAYOUT_PARAM] &&
                              !src0->op_params[MINI_SHORTLIST_PARAM];
 #endif
     if (src1->type != vec_dot_type) {
@@ -220,8 +221,8 @@ mini_ik_replace(ggml_code [=[
 ]=])
 mini_ik_add_patched_source(ggml "${ggml_cpu_source}" "${ggml_code}")
 target_sources(ggml PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/ik_delta.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/ik_ternary.c")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ik/ik_delta.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ik/ik_ternary.c")
 
 file(READ "${ik_model_source}" ik_model_code)
 mini_ik_replace(ik_model_code [=[#include "llama-model.h"]=] [=[#include "llama-model.h"
@@ -232,6 +233,7 @@ bool llama_model::repack_tied_output() {
 extern "C" void mini_ternary_enable_shortlist(struct llama_model *model) {
     auto *output = model->output;
     if (model->arch != LLM_ARCH_QWEN35 || !output || output->type != MINI_TYPE_PQ2_COMPACT ||
+        !output->op_params[MINI_OUTPUT_LAYOUT_PARAM] ||
         output->ne[0] != MINI_SHORTLIST_COLUMNS || output->ne[1] != MINI_SHORTLIST_VOCAB) {
         return;
     }
@@ -264,6 +266,8 @@ mini_ik_replace(ik_model_code [=[
 ]=] [=[
     std::memcpy(packed->op_params, original->op_params, sizeof(packed->op_params));
     if (compact) {
+        packed->op_params[MINI_OUTPUT_LAYOUT_PARAM] =
+            packed->ne[0] == MINI_SHORTLIST_COLUMNS && packed->ne[1] == MINI_SHORTLIST_VOCAB;
         mini_ternary_pack(original, packed);
     } else {
         ggml_backend_tensor_get(original, packed->data, 0, ggml_nbytes(original));

@@ -4,7 +4,7 @@
 #ifndef MINI_IK
 #include <ggml-cpu.h>
 #else
-#include "ik_ternary.h"
+#include "ik/ik_ternary.h"
 #endif
 #include <llama.h>
 #include <ctype.h>
@@ -29,6 +29,12 @@
 
 enum { VERIFY_WIDTH = 5, MATCH_LENGTH = 5, BATCH_SIZE = 64, FRAME_SIZE = 32, SYSTEM_SIZE = 64,
        TOP_K = 20, PENALTY_WINDOW = 64 };
+
+#ifdef MINI_IK
+enum { MAX_AUTO_THREADS = 4 };
+#else
+enum { MAX_AUTO_THREADS = 2 };
+#endif
 
 static const char system_message[] =
     "<|im_start|>system\n"
@@ -75,7 +81,6 @@ struct MiniEngine {
     int end_count;
     int capacity;
     int position;
-    int batch_size;
     int max_tokens;
     uint32_t seed;
     int vocab_size;
@@ -228,9 +233,8 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     }
 
     struct llama_context_params context = llama_context_default_params();
-    engine->batch_size = BATCH_SIZE;
     context.n_ctx = (uint32_t)options->context;
-    context.n_batch = (uint32_t)engine->batch_size;
+    context.n_batch = BATCH_SIZE;
     context.n_ubatch = context.n_batch;
     context.n_seq_max = 1;
     int threads = options->threads;
@@ -242,8 +246,8 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     const int count = cpu_order(cpus, &physical);
     if (!threads) {
         threads = MINI_REFERENCE_WORKERS;
-        if (physical >= MINI_MAX_AUTO_THREADS && mini_ternary_supported()) {
-            threads = MINI_MAX_AUTO_THREADS;
+        if (physical >= MAX_AUTO_THREADS && mini_ternary_supported()) {
+            threads = MAX_AUTO_THREADS;
         }
         if (physical > 0 && physical < threads) {
             threads = physical;
@@ -259,7 +263,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
 #else
     if (!threads) {
         const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-        threads = cpus > 0 && cpus < MINI_MAX_AUTO_THREADS ? (int)cpus : MINI_MAX_AUTO_THREADS;
+        threads = cpus > 0 && cpus < MAX_AUTO_THREADS ? (int)cpus : MAX_AUTO_THREADS;
     }
     context.n_outputs_max = 1;
     context.no_perf = true;
@@ -738,7 +742,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     memcpy(prompt + start + question_count, turn, sizeof(*prompt) * (size_t)turn_count);
 
     // Feed only the new turn. The hybrid attention state stays in the context.
-    for (int i = offset; i < prompt_end; i += engine->batch_size) {
+    for (int i = offset; i < prompt_end; i += BATCH_SIZE) {
         if (atomic_load_explicit(cancel, memory_order_relaxed)) {
             result.status = MINI_STOPPED;
             if (i != offset) {
@@ -748,8 +752,8 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
             return result;
         }
         const int left = prompt_end - i;
-        const bool last = left <= engine->batch_size;
-        if (!decode(engine, prompt + i, last ? left : engine->batch_size, last ? LAST_LOGITS : NO_LOGITS)) {
+        const bool last = left <= BATCH_SIZE;
+        if (!decode(engine, prompt + i, last ? left : BATCH_SIZE, last ? LAST_LOGITS : NO_LOGITS)) {
             goto decoding_failed;
         }
     }

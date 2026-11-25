@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "engine.h"
+#include "gui.h"
 
 #include <gtk/gtk.h>
 #include <stdio.h>

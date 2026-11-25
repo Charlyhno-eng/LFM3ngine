@@ -1,0 +1,37 @@
+# Architecture
+
+| Location | Responsibility |
+| --- | --- |
+| `src/app/main.c` | Launch the GTK interface or drive the line-oriented terminal chat. |
+| `src/app/gui.c` | GTK widgets, prompt history, and coordination between the main loop and the engine worker. |
+| `src/app/benchmark.c` | Parse benchmark flags and run a single prompt. |
+| `src/app/options.*`, `src/app/terminal_io.*` | Share model discovery and defaults, and share terminal streaming and metrics formatting. |
+| `src/engine.c`, `src/engine.h` | Load the model, assemble the ChatML prompt, own the conversation state, sample tokens, and stream results through a callback. |
+| `src/ik/` | IK CPU kernels and private integration headers. |
+| `cmake/` | Adapt the pinned IK sources at configuration time. |
+| `tools/bench_decode.py` | Alternate benchmark executables and compare their metrics and outputs. |
+
+Both executables link the same C11 `mini-engine` target. GTK is linked only
+into the chat when `MINI_GUI=ON`. With `MINI_GUI=OFF`, the chat reads one
+question per line. `MINI_IK` selects the backend independently of the
+interface. CMake fetches a pinned revision of either ik_llama.cpp or Prism
+llama.cpp. The IK integration writes adapted copies to the build directory
+and compiles them in place of the upstream translation units. Its CMake
+substitutions fail at configuration time if their source patterns disappear.
+
+Keep the engine API independent of GTK. A single caller owns an engine
+instance and serializes generation, reset and shutdown. The GTK worker is
+that caller in the graphical chat. It posts output to the main loop, which
+updates the widgets. The cancellation flag is atomic so the interface can
+request a stop during generation.
+
+The engine tracks the decoded position and can defer the last sampled token
+until the next decode. When a new turn fits, the engine reuses the committed
+attention and recurrent state. It clears that context when the new turn
+needs more room or when the caller requests a reset. The IK verification
+path may evaluate tentative tokens in a batch, then restore and replay the
+accepted inputs if the proposal diverges.
+
+Build directories and local GGUF models are ignored by Git. See the
+[optimization record](optimization/README.md#optimization-record) before
+changing backend kernels, numerical order, or scheduling.

@@ -7,11 +7,6 @@
 #include <stdint.h>
 
 enum { MINI_QUESTION_BYTES = 65536 };
-#ifdef MINI_IK
-enum { MINI_MAX_AUTO_THREADS = 4 };
-#else
-enum { MINI_MAX_AUTO_THREADS = 2 };
-#endif
 
 typedef struct MiniEngine MiniEngine;
 
@@ -50,9 +45,5 @@ void mini_close(MiniEngine *engine);
 void mini_reset(MiniEngine *engine);
 MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *cancel,
                          MiniOutput output, void *data);
-
-#ifdef MINI_GUI
-int mini_gui(const MiniOptions *options);
-#endif
 
 #endif
