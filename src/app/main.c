@@ -18,8 +18,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "Usage: %s\n", argv[0]);
         return 2;
     }
-    const MiniOptions options = {
-        .model_path = mini_find_model(),
+    MiniOptions options = {
         .context = DEFAULT_CONTEXT,
         .max_tokens = DEFAULT_MAX_TOKENS,
         .seed = UINT32_MAX,
@@ -27,17 +26,38 @@ int main(int argc, char **argv)
 #ifdef MINI_GUI
     return mini_gui(&options);
 #else
+    char *path = NULL;
+    size_t path_capacity = 0;
+    const bool interactive = isatty(STDIN_FILENO);
+    options.model_path = getenv("MINI_MODEL");
+    if (!options.model_path || !*options.model_path) {
+        if (interactive) {
+            fputs("GGUF model path: ", stderr);
+        }
+        ssize_t length = getline(&path, &path_capacity, stdin);
+        while (length > 0 && (path[length - 1] == '\r' || path[length - 1] == '\n')) {
+            path[--length] = '\0';
+        }
+        if (length <= 0) {
+            fputs("Enter a GGUF model path or set MINI_MODEL.\n", stderr);
+            free(path);
+            return 1;
+        }
+        options.model_path = path;
+    }
+
     atomic_bool cancel = false;
     const char *error;
     MiniEngine *engine = mini_open(&options, &cancel, &error);
     if (!engine) {
         fprintf(stderr, "%s (%s)\n", error, options.model_path);
+        free(path);
         return 1;
     }
+    free(path);
 
     char *question = NULL;
     size_t capacity = 0;
-    const bool interactive = isatty(STDIN_FILENO);
     if (interactive) {
         fputs("> ", stderr);
     }

@@ -1,18 +1,20 @@
 # Benchmarking
 
-Run the commands from the repository root with the model installed. Configure
+Run the commands from the repository root with the path to a local GGUF. Configure
 without GTK using `-DMINI_GUI=OFF` if the benchmark machine has no desktop.
 Use the same backend for paired runs unless the backend is the variable
 being measured.
 
 ```sh
 cmake --build build-gtk-verified --target mini-inference-bench --parallel 4
-./build-gtk-verified/mini-inference-bench --greedy --context 4096 --max-tokens 384 \
+./build-gtk-verified/mini-inference-bench --model "/path/to/model.gguf" \
+  --greedy --context 4096 --max-tokens 384 \
   --prompt 'Write a detailed science fiction story about an explorer visiting Mars. Develop the characters, explore the landscape, and include dialogue. Write at least 1000 words.'
 ```
 
-For repeated measurements, run `python3 tools/bench_decode.py build-gtk-verified/mini-inference-bench`
-from the repository root. Add `--reference /path/to/previous/mini-inference-bench` to
+For repeated measurements, run `python3 tools/bench_decode.py build-gtk-verified/mini-inference-bench --model "/path/to/model.gguf"`
+from the repository root. You can also supply the path in `MINI_MODEL`.
+Add `--reference /path/to/previous/mini-inference-bench` to
 alternate the binaries and verify their output. Use `--prompt` and `--seed` to
 measure a particular conversation starter with sampling.
 
@@ -42,6 +44,7 @@ binaries while still checking repeatability within each binary.
 
 ```sh
 python3 tools/bench_decode.py build-gtk-verified/mini-inference-bench \
+  --model "/path/to/model.gguf" \
   --reference /path/to/full-vocab/mini-inference-bench --allow-output-differences \
   --runs 5 --tokens 384 --threads 4
 ```

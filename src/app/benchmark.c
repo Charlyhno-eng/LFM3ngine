@@ -11,7 +11,7 @@ static void usage(FILE *stream, const char *program)
 {
     fprintf(stream,
             "Usage: %s [options]\n"
-            "  -m, --model FILE      Path to the GGUF file\n"
+            "  -m, --model FILE      Path to the GGUF file (or set MINI_MODEL)\n"
             "  -t, --threads N       Override automatic CPU thread selection\n"
             "  -c, --context N       Context budget (default: %d tokens)\n"
             "  -n, --max-tokens N    Maximum response length (default: %d tokens)\n"
@@ -84,14 +84,18 @@ int main(int argc, char **argv)
         default: goto invalid;
         }
     }
-    if (optind < argc || (options.model_path && !*options.model_path)) {
+    if (optind < argc) {
         goto invalid;
-    }
-    if (!options.model_path) {
-        options.model_path = mini_find_model();
     }
     if (!question) {
         fputs("Pass a benchmark question with --prompt.\n", stderr);
+        goto invalid;
+    }
+    if (!options.model_path) {
+        options.model_path = getenv("MINI_MODEL");
+    }
+    if (!options.model_path || !*options.model_path) {
+        fputs("Pass a GGUF model with --model or set MINI_MODEL.\n", stderr);
         goto invalid;
     }
 

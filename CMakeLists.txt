@@ -73,7 +73,7 @@ if(MINI_IK)
     target_compile_definitions(mini-engine PRIVATE MINI_IK)
 endif()
 
-add_executable(mini-inference src/app/main.c src/app/options.c)
+add_executable(mini-inference src/app/main.c)
 target_compile_options(mini-inference PRIVATE -Wall -Wextra -Wpedantic)
 target_link_options(mini-inference PRIVATE $<$<CONFIG:Release>:LINKER:--strip-all>)
 target_link_libraries(mini-inference PRIVATE mini-engine)
@@ -87,7 +87,6 @@ endif()
 
 add_executable(mini-inference-bench EXCLUDE_FROM_ALL
     src/app/benchmark.c
-    src/app/options.c
     src/app/terminal_io.c)
 target_compile_options(mini-inference-bench PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(mini-inference-bench PRIVATE mini-engine)

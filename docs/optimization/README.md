@@ -10,12 +10,41 @@ provide an exploratory result, the record preserves the available detail.
 
 | Area | Results and decisions |
 | --- | --- |
+| Local model selection | [Five GGUF compatibility checks and paired decode measurements](#local-model-selection) |
 | November 25 decode experiments | [Prompt lookup, projection layouts, and runtime trials](decode-2026-11-25.md) |
 | Output projection | [Striped layout and grouped verification](#striped-output-projection-and-five-row-verification) · [Shortlist and exact kernel alternatives](#output-shortlist-and-exact-ternary-kernel-trials) |
 | Decode kernels | [Recurrent state and SIMD variants](#decode-kernels-and-recurrent-state) · [Signed Hadamard](#fusing-signs-into-the-cpu-hadamard-rotation) · [Lookup unrolling and huge pages](#cpu-lookup-loop-and-ram-page-size-trials) |
 | Speculation | [Conversation prompt lookup](#verifying-multiple-tokens-per-cpu-pass) · [External draft table](#small-draft-predictor-for-open-ended-chat) |
 | CPU scheduling and packing | [Scheduling under load](#decode-scheduling-under-concurrent-cpu-load) · [Paired prefill](#paired-prefill-and-kernel-experiments) · [Four-worker decode and QKV](#four-worker-decode-compact-qkv-and-memory-bandwidth) · [Compact FFN](#compact-ffn-experiments) |
 | Platform and memory | [Initial CPU, GPU and memory tests](#initial-cpu-gpu-and-memory-measurements) |
+
+### Local model selection
+
+The GTK file chooser and terminal path replace automatic discovery of the
+project's Bonsai 2 2B file. Both benchmark executables link the same IK inference
+engine. The reference is commit `efa8b1a` and the updated build includes model
+selection. Each comparison used Release builds on the i7-1195G7 with four
+workers, a 4,096-token context and the greedy Mars prompt from the
+[benchmark guide](benchmarking.md). Runs alternated the build order using the
+same local GGUF. The token counts below are the requested and actual lengths
+for each run.
+
+| GGUF | Tokens | Pairs | Reference tok/s, median (range) | Updated tok/s, median (range) | Median first token (s), before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen 3.5 0.8B M-TS Q4_K_M | 64 | 3 | 29.88 (29.06–30.30) | 29.58 (29.12–30.45) | 0.32 → 0.31 |
+| Ternary Bonsai 2 2B PQ2_0 | 192 | 5 | 28.96 (28.03–29.29) | 28.63 (27.49–29.01) | 0.48 → 0.47 |
+| Ternary Bonsai 2 4B PQ2_0 | 64 | 3 | 11.23 (11.01–11.31) | 11.16 (11.13–11.37) | 1.28 → 1.23 |
+| Ternary Bonsai 2 9B PQ2_0 | 64 | 3 | 6.14 (6.01–6.22) | 6.16 (6.13–6.21) | 2.83 → 2.84 |
+| Ternary Bonsai 2.5 27B PTQ1_0 | 32 | 3 | 1.73 (1.73–1.75) | 1.73 (1.73–1.75) | 10.57 → 10.52 |
+
+All 17 pairs produced identical text and token counts. The measured
+throughput ranges overlapped for each model. The GTK chat opened all five
+files in one session and generated two replies per model, reusing a detail
+from the first turn in the second. The Prism terminal build completed the
+same two-turn check for all five files, alternating between standard input
+and `MINI_MODEL` for the model path. In a GTK switch from the 27B model to
+Qwen, process RSS went from 6,451 to 642 MiB after the new model was ready.
+Keep the model selector and the existing decode path.
 
 ### Striped output projection and five-row verification
 
@@ -217,6 +246,7 @@ prompt lookup became the default and run it with its ordinary settings.
 binary=build-gtk-verified/mini-inference-bench
 baseline=/path/to/pre-prompt-lookup/mini-inference-bench
 python3 tools/bench_decode.py "$binary" --reference "$baseline" \
+  --model "/path/to/Ternary-Bonsai-2-2B-PQ2_0.gguf" \
   --threads 4 --runs 3 --tokens 192 \
   --prompt 'Repeat the following sentence exactly twenty times, one per line: The copper kettle whistles softly before the water starts to boil.'
 ```

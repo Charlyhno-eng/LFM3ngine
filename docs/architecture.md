@@ -5,7 +5,7 @@
 | `src/app/main.c` | Launch the GTK interface or drive the line-oriented terminal chat. |
 | `src/app/gui.c` | GTK widgets, prompt history, and coordination between the main loop and the engine worker. |
 | `src/app/benchmark.c` | Parse benchmark flags and run a single prompt. |
-| `src/app/options.*`, `src/app/terminal_io.*` | Share model discovery and defaults, and share terminal streaming and metrics formatting. |
+| `src/app/options.h`, `src/app/terminal_io.*` | Shared chat defaults, terminal streaming and metrics formatting. |
 | `src/engine.c`, `src/engine.h` | Load the model, assemble the ChatML prompt, own the conversation state, sample tokens, and stream results through a callback. |
 | `src/ik/` | IK CPU kernels and private integration headers. |
 | `cmake/` | Adapt the pinned IK sources at configuration time. |
@@ -21,9 +21,10 @@ substitutions fail at configuration time if their source patterns disappear.
 
 Keep the engine API independent of GTK. A single caller owns an engine
 instance and serializes generation, reset and shutdown. The GTK worker is
-that caller in the graphical chat. It posts output to the main loop, which
-updates the widgets. The cancellation flag is atomic so the interface can
-request a stop during generation.
+that caller in the graphical chat. It waits for a path from the file chooser
+and closes the previous engine before opening another model. It posts output
+to the main loop, which updates the widgets. The cancellation flag is atomic
+so the interface can request a stop during generation.
 
 The engine tracks the decoded position and can defer the last sampled token
 until the next decode. When a new turn fits, the engine reuses the committed

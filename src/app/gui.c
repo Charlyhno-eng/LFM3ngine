@@ -74,10 +74,13 @@ static const char chat_css[] =
     ".mini-chat button.chat-action.send:disabled { background-color: rgba(255, 255, 255, 0.10); color: #a3a5a9; }"
     ".mini-chat .chat-footer { color: #c0c2c6; font-size: 0.9em; }";
 
-typedef enum { LOADING, READY, GENERATING, LOAD_ERROR } Phase;
+typedef enum { NO_MODEL, LOADING, READY, GENERATING, LOAD_ERROR } Phase;
 
 typedef struct {
     const MiniOptions *options;
+    GtkHeaderBar *header;
+    GtkWidget *open_model;
+    char *model_path;
     GtkTextView *transcript;
     GtkTextBuffer *buffer;
     GtkTextMark *bottom;
@@ -105,6 +108,7 @@ typedef struct {
     GCond request;
     atomic_bool cancel;
     atomic_bool closing;
+    char *requested_model;
     char *question;
     bool reset_requested;
     guint update_id;
@@ -121,13 +125,20 @@ static const char *skip_whitespace(const char *text)
     return text;
 }
 
+static bool can_open_model(Phase phase)
+{
+    return phase == NO_MODEL || phase == READY || phase == LOAD_ERROR;
+}
+
 static void refresh_controls(Gui *gui)
 {
     const bool ready = gui->phase == READY;
     const bool running = gui->phase == GENERATING;
+    gtk_widget_set_sensitive(gui->open_model, can_open_model(gui->phase));
     gtk_widget_set_sensitive(gui->clear, ready && gtk_text_buffer_get_char_count(gui->buffer) > 0);
     const char *draft = skip_whitespace(gtk_entry_get_text(gui->entry));
-    gtk_widget_set_sensitive(gui->send, gui->phase != LOAD_ERROR && !gui->queued_question && *draft);
+    gtk_widget_set_sensitive(gui->send, (ready || running || gui->phase == LOADING) &&
+                             !gui->queued_question && *draft);
     gtk_widget_set_visible(gui->stop, running);
     gtk_widget_set_sensitive(gui->stop, running && !gui->stopping);
 }
@@ -198,7 +209,7 @@ static void start_question(Gui *gui, char *question)
     }
     append(gui, "You\n", "speaker");
     append(gui, question, NULL);
-    append(gui, "\n\nBonsai\n", "speaker");
+    append(gui, "\n\nAssistant\n", "speaker");
     gtk_text_view_scroll_mark_onscreen(gui->transcript, gui->bottom);
 
     gui->phase = GENERATING;
@@ -277,9 +288,6 @@ static gboolean apply_update(gpointer data)
             }
             g_clear_pointer(&gui->queued_question, g_free);
         }
-        char *path = g_filename_display_name(gui->options->model_path);
-        append(gui, path, NULL);
-        g_free(path);
     }
     refresh_controls(gui);
     return G_SOURCE_REMOVE;
@@ -344,20 +352,26 @@ static void receive_output(const char *bytes, size_t length, MiniStats stats, vo
 static gpointer run_worker(gpointer data)
 {
     Gui *gui = data;
-    const char *error;
-    MiniEngine *engine = mini_open(gui->options, &gui->closing, &error);
-    g_mutex_lock(&gui->lock);
-    gui->worker_phase = engine ? READY : LOAD_ERROR;
-    gui->result.error = engine ? NULL : error;
-    queue_update(gui);
-    if (!engine) {
-        g_mutex_unlock(&gui->lock);
-        return NULL;
-    }
-
+    MiniEngine *engine = NULL;
     Stream stream = { .gui = gui, .bytes = g_string_new(NULL) };
+    g_mutex_lock(&gui->lock);
     while (!atomic_load_explicit(&gui->closing, memory_order_relaxed)) {
-        if (!gui->question) {
+        if (gui->requested_model) {
+            char *path = g_steal_pointer(&gui->requested_model);
+            g_mutex_unlock(&gui->lock);
+            mini_close(engine);
+            const char *error;
+            MiniOptions options = *gui->options;
+            options.model_path = path;
+            engine = mini_open(&options, &gui->closing, &error);
+            g_free(path);
+            g_mutex_lock(&gui->lock);
+            gui->worker_phase = engine ? READY : LOAD_ERROR;
+            gui->result = (MiniResult){ .error = engine ? NULL : error };
+            queue_update(gui);
+            continue;
+        }
+        if (!engine || !gui->question) {
             g_cond_wait(&gui->request, &gui->lock);
             continue;
         }
@@ -389,7 +403,7 @@ static void send_question(GtkWidget *widget, gpointer data)
 {
     (void)widget;
     Gui *gui = data;
-    if (gui->phase == LOAD_ERROR || gui->queued_question) {
+    if (gui->phase == NO_MODEL || gui->phase == LOAD_ERROR || gui->queued_question) {
         return;
     }
     const char *draft = skip_whitespace(gtk_entry_get_text(gui->entry));
@@ -417,6 +431,68 @@ static void send_question(GtkWidget *widget, gpointer data)
     gtk_entry_set_text(gui->entry, "");
     refresh_controls(gui);
     gtk_widget_grab_focus(GTK_WIDGET(gui->entry));
+}
+
+static void model_chosen(GtkDialog *dialog, gint response, gpointer data)
+{
+    Gui *gui = data;
+    char *path = response == GTK_RESPONSE_ACCEPT ?
+                 gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog)) : NULL;
+    gtk_widget_destroy(GTK_WIDGET(dialog));
+    if (!path) {
+        return;
+    }
+    g_free(gui->model_path);
+    gui->model_path = path;
+    char *name = g_filename_display_basename(path);
+    gtk_header_bar_set_subtitle(gui->header, name);
+    g_free(name);
+    char *display_path = g_filename_display_name(path);
+    gtk_widget_set_tooltip_text(gui->open_model, display_path);
+    g_free(display_path);
+
+    gui->phase = LOADING;
+    gui->reset_next = false;
+    gtk_text_buffer_set_text(gui->buffer, "", 0);
+    gtk_label_set_text(gui->status, "Loading model…");
+    show_rate(gui, (MiniStats){0});
+    refresh_controls(gui);
+    gtk_widget_grab_focus(GTK_WIDGET(gui->entry));
+
+    g_mutex_lock(&gui->lock);
+    gui->requested_model = g_strdup(path);
+    g_cond_signal(&gui->request);
+    g_mutex_unlock(&gui->lock);
+}
+
+static void choose_model(GtkButton *button, gpointer data)
+{
+    Gui *gui = data;
+    if (!can_open_model(gui->phase)) {
+        return;
+    }
+    GtkWindow *window = GTK_WINDOW(gtk_widget_get_toplevel(GTK_WIDGET(button)));
+    GtkWidget *dialog = gtk_file_chooser_dialog_new("Open GGUF model", window,
+        GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_window_set_modal(GTK_WINDOW(dialog), true);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(dialog), true);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
+    GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
+    GtkFileFilter *gguf = gtk_file_filter_new();
+    gtk_file_filter_set_name(gguf, "GGUF models");
+    gtk_file_filter_add_pattern(gguf, "*.[gG][gG][uU][fF]");
+    gtk_file_chooser_add_filter(chooser, gguf);
+    GtkFileFilter *all = gtk_file_filter_new();
+    gtk_file_filter_set_name(all, "All files");
+    gtk_file_filter_add_pattern(all, "*");
+    gtk_file_chooser_add_filter(chooser, all);
+    if (gui->model_path) {
+        char *directory = g_path_get_dirname(gui->model_path);
+        gtk_file_chooser_set_current_folder(chooser, directory);
+        g_free(directory);
+    }
+    g_signal_connect(dialog, "response", G_CALLBACK(model_chosen), gui);
+    gtk_widget_show(dialog);
 }
 
 static gboolean navigate_prompt_history(GtkWidget *widget, GdkEventKey *event, gpointer data)
@@ -510,7 +586,7 @@ static void update_translucency(GdkScreen *screen, GtkWidget *window)
 int mini_gui(const MiniOptions *options)
 {
     if (!gtk_init_check(NULL, NULL)) {
-        fputs("Display unavailable. Use --prompt for terminal mode.\n", stderr);
+        fputs("Display unavailable. Build with MINI_GUI=OFF for terminal mode.\n", stderr);
         return 1;
     }
 
@@ -537,9 +613,12 @@ int mini_gui(const MiniOptions *options)
     g_signal_connect_object(screen, "composited-changed", G_CALLBACK(update_translucency), window, 0);
 
     GtkWidget *header = gtk_header_bar_new();
-    gtk_header_bar_set_title(GTK_HEADER_BAR(header), "Mini Inference");
-    gtk_header_bar_set_has_subtitle(GTK_HEADER_BAR(header), false);
-    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header), true);
+    gui.header = GTK_HEADER_BAR(header);
+    gtk_header_bar_set_title(gui.header, "Mini Inference");
+    gtk_header_bar_set_show_close_button(gui.header, true);
+    gui.open_model = gtk_button_new_with_label("Open model…");
+    gtk_style_context_add_class(gtk_widget_get_style_context(gui.open_model), "chat-action");
+    gtk_header_bar_pack_start(gui.header, gui.open_model);
     gui.clear = gtk_button_new_with_label("New chat");
     gtk_style_context_add_class(gtk_widget_get_style_context(gui.clear), "chat-action");
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), gui.clear);
@@ -591,7 +670,7 @@ int mini_gui(const MiniOptions *options)
     GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
     gtk_style_context_add_class(gtk_widget_get_style_context(footer), "chat-footer");
     gtk_box_pack_start(GTK_BOX(body), footer, false, false, 0);
-    gui.status = GTK_LABEL(gtk_label_new("Loading model…"));
+    gui.status = GTK_LABEL(gtk_label_new("Choose a GGUF model to start."));
     gtk_label_set_xalign(gui.status, 0);
     gtk_label_set_ellipsize(gui.status, PANGO_ELLIPSIZE_END);
     gtk_box_pack_start(GTK_BOX(footer), GTK_WIDGET(gui.status), true, true, 0);
@@ -610,6 +689,7 @@ int mini_gui(const MiniOptions *options)
     g_signal_connect(gui.send, "clicked", G_CALLBACK(send_question), &gui);
     g_signal_connect(gui.stop, "clicked", G_CALLBACK(stop_generation), &gui);
     g_signal_connect(gui.clear, "clicked", G_CALLBACK(new_chat), &gui);
+    g_signal_connect(gui.open_model, "clicked", G_CALLBACK(choose_model), &gui);
     refresh_controls(&gui);
     gtk_window_set_focus(GTK_WINDOW(window), GTK_WIDGET(gui.entry));
     gtk_widget_show_all(window);
@@ -623,6 +703,8 @@ int mini_gui(const MiniOptions *options)
     if (gui.update_id) {
         g_source_remove(gui.update_id);
     }
+    g_free(gui.model_path);
+    g_free(gui.requested_model);
     g_free(gui.question);
     g_free(gui.queued_question);
     g_free(gui.history_draft);
@@ -632,5 +714,5 @@ int mini_gui(const MiniOptions *options)
     g_mutex_clear(&gui.lock);
     gtk_style_context_remove_provider_for_screen(screen, GTK_STYLE_PROVIDER(css));
     g_object_unref(css);
-    return gui.phase == LOAD_ERROR ? 1 : 0;
+    return 0;
 }
