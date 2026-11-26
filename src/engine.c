@@ -248,7 +248,7 @@ void mini_close(MiniEngine *engine)
 void mini_reset(MiniEngine *engine)
 {
     llama_synchronize(engine->context);
-    llama_memory_clear(llama_get_memory(engine->context), false);
+    llama_memory_clear(llama_get_memory(engine->context), true);
     engine->position = 0;
     engine->answer_count = 0;
 }

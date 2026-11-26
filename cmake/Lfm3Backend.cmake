@@ -43,6 +43,45 @@ function(mini_restrict_llama_to_lfm target)
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
+function(mini_allocate_cpu_buffers_on_demand target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(backend_source "ggml-backend.cpp")
+    set(allocator "static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${backend_source}")
+    file(READ "${source_dir}/${backend_source}" backend_code)
+    string(FIND "${backend_code}" "${allocator}" allocator_pos)
+    if(NOT backend_source IN_LIST sources OR allocator_pos EQUAL -1)
+        message(FATAL_ERROR "Review the CPU buffer allocator when updating llama.cpp.")
+    endif()
+
+    set(mapped_allocator [=[
+    // Large CPU buffers include the attention cache. Keep untouched pages
+    // backed by the kernel's zero page instead of faulting them in with memset.
+    if (size >= 2 * 1024 * 1024) {
+        void * data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (data != MAP_FAILED) {
+            auto iface = ggml_backend_cpu_buffer_i;
+            iface.free_buffer = [](ggml_backend_buffer_t buffer) {
+                munmap(buffer->context, buffer->size);
+            };
+            iface.clear = [](ggml_backend_buffer_t buffer, uint8_t value) {
+                if (value != 0 || madvise(buffer->context, buffer->size, MADV_DONTNEED) != 0) {
+                    ggml_backend_cpu_buffer_clear(buffer, value);
+                }
+            };
+            return ggml_backend_buffer_init(buft, iface, data, size);
+        }
+    }
+]=])
+    string(REPLACE "${allocator}" "${allocator}${mapped_allocator}" backend_code "${backend_code}")
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-backend-mini.cpp")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "#include <sys/mman.h>\n${backend_code}" @ONLY)
+    list(REMOVE_ITEM sources "${backend_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
 function(mini_tune_llama_cpu target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)

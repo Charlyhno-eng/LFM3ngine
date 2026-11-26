@@ -131,7 +131,6 @@ typedef struct {
     GtkLabel *ram;
     GtkLabel *cpu;
     Phase phase;
-    bool reset_next;
     bool stopping;
     char *queued_question;
     GPtrArray *prompt_history;
@@ -285,8 +284,6 @@ static void start_question(Gui *gui, char *question)
     gui->worker_phase = GENERATING;
     gui->question = question;
     gui->result = (MiniResult){0};
-    gui->reset_requested = gui->reset_next;
-    gui->reset_next = false;
     g_cond_signal(&gui->request);
     g_mutex_unlock(&gui->lock);
 
@@ -447,18 +444,21 @@ static gpointer run_worker(gpointer data)
             queue_update(gui);
             continue;
         }
+        if (engine && gui->reset_requested) {
+            gui->reset_requested = false;
+            g_mutex_unlock(&gui->lock);
+            api->reset(engine);
+            g_mutex_lock(&gui->lock);
+            continue;
+        }
         if (!engine || !gui->question) {
             g_cond_wait(&gui->request, &gui->lock);
             continue;
         }
         char *question = gui->question;
         gui->question = NULL;
-        const bool reset = gui->reset_requested;
         g_mutex_unlock(&gui->lock);
 
-        if (reset) {
-            api->reset(engine);
-        }
         stream.last_update = 0;
         stream.sent_text = false;
         const MiniResult result = api->generate(engine, question, &gui->cancel, receive_output, &stream);
@@ -538,7 +538,6 @@ static void load_model(Gui *gui, char *path)
     g_free(display_path);
 
     gui->phase = LOADING;
-    gui->reset_next = false;
     gtk_text_buffer_set_text(gui->buffer, "", 0);
     gtk_label_set_text(gui->status, "");
     show_rate(gui, (MiniStats){0});
@@ -547,6 +546,7 @@ static void load_model(Gui *gui, char *path)
     gtk_widget_grab_focus(GTK_WIDGET(gui->entry));
 
     g_mutex_lock(&gui->lock);
+    gui->reset_requested = false;
     gui->requested_model = g_strdup(path);
     if (gui->worker) {
         g_cond_signal(&gui->request);
@@ -716,7 +716,10 @@ static void new_chat(GtkButton *button, gpointer data)
 {
     (void)button;
     Gui *gui = data;
-    gui->reset_next = true;
+    g_mutex_lock(&gui->lock);
+    gui->reset_requested = true;
+    g_cond_signal(&gui->request);
+    g_mutex_unlock(&gui->lock);
     gtk_text_buffer_set_text(gui->buffer, "", 0);
     gtk_label_set_text(gui->status, "Ready");
     show_rate(gui, (MiniStats){0});
