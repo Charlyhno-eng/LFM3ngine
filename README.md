@@ -1,8 +1,6 @@
 # Mini Inference
 
-Mini Inference is a lightweight Linux chat that runs language models on your CPU. Choose a local GGUF file in the GTK interface and read replies as they are generated.
-
-Tested models include **Qwen 3.5 0.8B**, **Ternary Bonsai 2 (2B, 4B, and 9B)**, and **Ternary Bonsai 2.5 (27B)**.
+Mini Inference is a lightweight Linux chat for LiquidAI LFM3 1.7B. Choose the local GGUF in GTK and stream replies from your CPU.
 
 ```sh
 ./build-gtk-verified/mini-inference

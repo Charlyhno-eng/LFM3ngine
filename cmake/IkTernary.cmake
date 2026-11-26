@@ -224,6 +224,43 @@ target_sources(ggml PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/ik/ik_delta.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/ik/ik_ternary.c")
 
+set(ik_r8_source "${ik_SOURCE_DIR}/ggml/src/iqk/iqk_gemm_1bit.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ik_r8_source}")
+file(READ "${ik_r8_source}" ik_r8_code)
+mini_ik_replace(ik_r8_code [=[#include "ggml-impl.h"]=] [=[#include "ggml-impl.h"
+
+#include <type_traits>]=])
+mini_ik_replace(ik_r8_code [=[
+                    deq.dequant_avx512(k, iq2l[ib], iq2h[ib], qx);
+]=] [=[
+                    if constexpr (nrc_y == 1 && std::is_same_v<Block, block_pq2_0_r8>) {
+                        // Fetch both eight-row weight streams four blocks ahead.
+                        // Continue into the next tile only if this worker owns all 16 rows.
+                        constexpr int groups_per_block = QK_PQ2_0 / 32;
+                        constexpr int lookahead = 4 * groups_per_block;
+                        constexpr int group_bytes = 64;
+                        const int step = k + lookahead;
+                        const int future_block = ib + step / groups_per_block;
+                        const int offset = (step % groups_per_block) * group_bytes;
+                        const bool next_tile = future_block >= nb;
+                        if (!next_tile || nrc_x - ix >= 32) {
+                            const auto * future_l = next_tile
+                                ? (const Block *)((const char *)vx + (ix + 16)*bx)
+                                : iq2l;
+                            const auto * future_h = next_tile
+                                ? (const Block *)((const char *)vx + (ix + 24)*bx)
+                                : iq2h;
+                            const int block = next_tile ? future_block - nb : future_block;
+                            if (block < nb) {
+                                _mm_prefetch((const char *)future_l[block].qs + offset, _MM_HINT_T2);
+                                _mm_prefetch((const char *)future_h[block].qs + offset, _MM_HINT_T2);
+                            }
+                        }
+                    }
+                    deq.dequant_avx512(k, iq2l[ib], iq2h[ib], qx);
+]=])
+mini_ik_add_patched_source(ggml "${ik_r8_source}" "${ik_r8_code}")
+
 file(READ "${ik_model_source}" ik_model_code)
 mini_ik_replace(ik_model_code [=[#include "llama-model.h"]=] [=[#include "llama-model.h"
 #include "ik_ternary.h"]=])

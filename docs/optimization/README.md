@@ -12,12 +12,38 @@ provide an exploratory result, the record preserves the available detail.
 | --- | --- |
 | Graphical idle memory | [Static XCB and musl](#static-xcb-and-musl-welcome-screen) · [XCB welcome screen](#xcb-welcome-screen) · [X11 resource sampling](#x11-welcome-resource-sampling) · [Original Xlib welcome screen](#x11-welcome-before-gtk) · [Initial GTK startup reductions](#gtk-startup-without-a-model) |
 | Local model selection | [Five GGUF compatibility checks and paired decode measurements](#local-model-selection) |
+| LFM3 first visible text | [Direct-answer chat template and GTK streaming](#lfm3-first-visible-text) |
+| First-reply inference engines | [PrismML November 26 release, IK, and research candidates](first-reply-engines-2026-11-26.md) |
+| Single-token PQ2 decode | [R8 prefetch, convolution, and barrier trials](decode-pq2-prefetch-2026-11-26.md) |
+| First-reply decoding with Firefox | [CPU kernel trials and paired measurements](decode-first-reply-2026-11-26.md) |
+| November 26 decoder architecture trials | [Longest-suffix lookup, recurrent checkpoints, draft models, and vocabulary projection](decode-2026-11-26-architectures.md) |
+| November 26 follow-up | [CPU graph profiling, projection kernels, and scheduler trials](decode-2026-11-26-followup.md) |
+| November 26 decode experiments | [Five-model baseline, striped verification, and CPU kernel trials](decode-2026-11-26.md) |
 | November 25 decode experiments | [Prompt lookup, projection layouts, and runtime trials](decode-2026-11-25.md) |
 | Output projection | [Striped layout and grouped verification](#striped-output-projection-and-five-row-verification) · [Shortlist and exact kernel alternatives](#output-shortlist-and-exact-ternary-kernel-trials) |
 | Decode kernels | [Recurrent state and SIMD variants](#decode-kernels-and-recurrent-state) · [Signed Hadamard](#fusing-signs-into-the-cpu-hadamard-rotation) · [Lookup unrolling and huge pages](#cpu-lookup-loop-and-ram-page-size-trials) |
 | Speculation | [Conversation prompt lookup](#verifying-multiple-tokens-per-cpu-pass) · [External draft table](#small-draft-predictor-for-open-ended-chat) |
 | CPU scheduling and packing | [Scheduling under load](#decode-scheduling-under-concurrent-cpu-load) · [Paired prefill](#paired-prefill-and-kernel-experiments) · [Four-worker decode and QKV](#four-worker-decode-compact-qkv-and-memory-bandwidth) · [Compact FFN](#compact-ffn-experiments) |
 | Platform and memory | [Initial CPU, GPU and memory tests](#initial-cpu-gpu-and-memory-measurements) |
+
+### LFM3 first visible text
+
+Two native Release runs on the i7-1195G7 used the same LFM3 1.7B Q4_K_M GGUF,
+4,096-token context, two automatic workers, seed 42, and a 384-token limit.
+The prompt was « que penses tu du biocomputing ? ». A pipe measured elapsed
+time from process launch, including model loading, to the first byte of the
+answer. The engine separately reports the time from generation start to the
+first sampled token.
+
+| Chat template and language instruction | First byte | First sampled token | Reply language |
+| --- | ---: | ---: | --- |
+| Open reasoning block, original instruction | 11.44 s | 0.64 s | Spanish |
+| Empty reasoning block, explicit language matching | 1.13 s | 0.88 s | French |
+
+Keep the direct-answer template and the revised language instruction. GTK also
+queues the first complete UTF-8 fragment immediately and continues batching
+later updates. In an isolated X11 smoke test, the transcript showed French
+text while the generation status and Stop button were still visible.
 
 ### X11 welcome before GTK
 

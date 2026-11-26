@@ -7,7 +7,7 @@ being measured.
 
 ```sh
 cmake --build build-gtk-verified --target mini-inference-bench --parallel 4
-./build-gtk-verified/mini-inference-bench --model "/path/to/model.gguf" \
+./build-gtk-verified/mini-inference-bench --model "/path/to/LFM3-1.7B-Q4_K_M.gguf" \
   --greedy --context 4096 --max-tokens 384 \
   --prompt 'Write a detailed science fiction story about an explorer visiting Mars. Develop the characters, explore the landscape, and include dialogue. Write at least 1000 words.'
 ```
@@ -34,9 +34,9 @@ variation between sessions. Keep baseline binaries before editing the code.
 For older revisions that predate `mini-inference-bench`, use the historical
 `mini-inference` binary if it accepts the same benchmark flags.
 
-## Full vocabulary comparison
+## Full vocabulary comparison in Bonsai revisions
 
-To isolate shortlist selection on a current revision, build a reference with
+To isolate shortlist selection on a revision that includes it, build a reference with
 the call to `mini_ternary_enable_shortlist` in `mini_open` disabled. This
 retains the same packed weights and kernels. Use a separate checkout and build
 directory for the reference. The script can allow output differences between

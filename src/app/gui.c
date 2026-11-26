@@ -367,6 +367,7 @@ typedef struct {
     Gui *gui;
     GString *bytes;
     gint64 last_update;
+    bool sent_text;
 } Stream;
 
 static void flush_output(Stream *stream, MiniStats stats, bool final)
@@ -386,6 +387,7 @@ static void flush_output(Stream *stream, MiniStats stats, bool final)
     Gui *gui = stream->gui;
     g_mutex_lock(&gui->lock);
     if (length) {
+        stream->sent_text = true;
         if (g_utf8_validate(bytes->str, (gssize)length, NULL)) {
             g_string_append_len(gui->incoming, bytes->str, (gssize)length);
         } else {
@@ -405,7 +407,7 @@ static void receive_output(const char *bytes, size_t length, MiniStats stats, vo
     Stream *stream = data;
     g_string_append_len(stream->bytes, bytes, (gssize)length);
     const gint64 now = g_get_monotonic_time();
-    if (now - stream->last_update >= 100000) {
+    if ((length && !stream->sent_text) || now - stream->last_update >= 100000) {
         stream->last_update = now;
         flush_output(stream, stats, false);
     }
@@ -453,6 +455,7 @@ static gpointer run_worker(gpointer data)
             api->reset(engine);
         }
         stream.last_update = 0;
+        stream.sent_text = false;
         const MiniResult result = api->generate(engine, question, &gui->cancel, receive_output, &stream);
         flush_output(&stream, result.stats, true);
         g_free(question);

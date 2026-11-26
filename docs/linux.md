@@ -16,8 +16,8 @@ settings, and explicit `GTK_USE_PORTAL=1` use the GTK welcome screen.
 On X11 the launcher checks accessibility status if the display advertises
 an AT-SPI bus. Set `MINI_GTK_WELCOME=1` to request the GTK welcome screen.
 
-The chat supports Ternary Bonsai 2 and 2.5 and Qwen 3.5 text models with the
-compatible ChatML template. The active filename appears above the conversation.
+Select the LiquidAI LFM3 1.7B text GGUF in the model chooser. The tested file
+is `LFM3-1.7B-Q4_K_M.gguf`. The active filename appears above the conversation.
 The chat formats Markdown in assistant replies as they arrive, including
 headings, bold, italics, lists, block quotes, and code.
 
@@ -51,17 +51,17 @@ See the [idle memory measurements](optimization/README.md#static-xcb-and-musl-we
 
 ## Response length
 
-The chat asks the model to develop explanations and respect the requested
-length. The default limit is 1,024 generated tokens per reply. Generation can
-end earlier when the model finishes the answer. The conversation has a
-4,096-token context.
+LFM3 uses its direct-answer chat template. The transcript displays the answer
+as it streams. If the model opens a reasoning block, the app hides it and
+counts its sampled tokens toward the 1,024-token reply limit and generation
+metrics. The conversation uses a 4,096-token context.
 
 ## Terminal build
 
-To build a terminal-only version with the Prism backend, run these commands.
+To build a terminal-only version, run these commands.
 
 ```sh
-cmake -S . -B build-cli-verified -DMINI_GUI=OFF -DMINI_IK=OFF
+cmake -S . -B build-cli-verified -DMINI_GUI=OFF
 cmake --build build-cli-verified --target mini-inference --parallel 4
 ./build-cli-verified/mini-inference
 ```

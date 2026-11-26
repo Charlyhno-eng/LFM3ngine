@@ -10,9 +10,8 @@
 | `src/app/engine_loader.c`, `src/app/engine_module.*` | Load the GTK build's engine module and provide access to its C API. |
 | `src/app/benchmark.c` | Parse benchmark flags and run a single prompt. |
 | `src/app/options.h`, `src/app/terminal_io.*` | Shared chat defaults, terminal streaming and metrics formatting. |
-| `src/engine.c`, `src/engine.h` | Load the model, assemble the ChatML prompt, own the conversation state, sample tokens, and stream results through a callback. |
-| `src/ik/` | IK CPU kernels and private integration headers. |
-| `cmake/` | Adapt the pinned IK sources and build the optional musl launcher. |
+| `src/engine.c`, `src/engine.h` | Load LFM3, assemble its ChatML prompt, own the conversation state, and stream final answer tokens through a callback. |
+| `cmake/X11Musl.cmake` | Build the optional musl launcher. |
 | `tools/bench_decode.py` | Alternate benchmark executables and compare their metrics and outputs. |
 
 The GTK module, terminal chat and benchmark use the same C11 `mini-engine`
@@ -26,12 +25,8 @@ directly. When X11 advertises an AT-SPI bus, a short-lived companion
 process checks whether accessibility is active before the launcher chooses
 the welcome screen. The GTK executable opens the adjacent engine module on demand.
 The terminal chat and benchmark link the engine directly.
-With `MINI_GUI=OFF`, the chat reads one question per line. `MINI_IK` selects
-the backend independently of the interface. CMake fetches a pinned revision
-of either ik_llama.cpp or Prism llama.cpp. The IK integration writes adapted
-copies to the build directory
-and compiles them in place of the upstream translation units. Its CMake
-substitutions fail at configuration time if their source patterns disappear.
+With `MINI_GUI=OFF`, the chat reads one question per line. Both interfaces
+use the same pinned llama.cpp release for LFM3.
 
 Keep the engine API independent of GTK. A single caller owns an engine
 instance and serializes generation, reset and shutdown. The GTK worker is
@@ -42,12 +37,12 @@ and posts output to the main loop, which accumulates and renders the active
 reply as Markdown. The atomic cancellation flag lets the interface request
 a stop during generation.
 
-The engine tracks the decoded position and can defer the last sampled token
-until the next decode. When a new turn fits, the engine reuses the committed
-attention and recurrent state. It clears that context when the new turn
-needs more room or when the caller requests a reset. The IK verification
-path may evaluate tentative tokens in a batch, then restore and replay the
-accepted inputs if the proposal diverges.
+The engine decodes each question into the conversation sequence, then shares
+that prefix with a temporary sequence for generation. Only the answer tokens
+are saved for the next turn. When the next turn fits, the engine appends the
+previous answer with an empty reasoning block and reuses the committed attention
+and convolution state. When the turn needs more room or the caller requests a
+reset, the engine clears the context.
 
 Build directories and local GGUF models are ignored by Git. See the
 [optimization record](optimization/README.md#optimization-record) before

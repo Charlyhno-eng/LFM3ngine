@@ -23,6 +23,7 @@ enum {
     SHORTLIST_BLOCKS = MINI_SHORTLIST_COLUMNS / MINI_TERNARY_BLOCK,
     SHORTLIST_PREFIX = SHORTLIST_BLOCKS / 2,
     OUTPUT_STRIPE_TILES = 32,
+    FULL_OUTPUT_STRIPE_TILES = 8,
     SHORTLIST_DIVISOR = 8,
     SHORTLIST_SPECIAL_TILES = MINI_SHORTLIST_SPECIAL_TOKENS / TERNARY_ROWS,
 };
@@ -279,9 +280,23 @@ void matmul_tile_range(const struct ggml_tensor *weights, const char *input, siz
     }
 
     if (weights->op_params[MINI_OUTPUT_LAYOUT_PARAM]) {
-        for (size_t tile = begin; tile < end; ++tile) {
-            matmul_tile(weights, activation, output, output_stride, tile, end,
-                        blocks, count, lookup, 0, blocks, true);
+        // Reuse each prefix block's lookups across adjacent tiles. Eight
+        // tiles keep the partial logits small enough for five output rows.
+        for (size_t stripe = begin; stripe < end;) {
+            const size_t next = (stripe / FULL_OUTPUT_STRIPE_TILES + 1) * FULL_OUTPUT_STRIPE_TILES;
+            const size_t stripe_end = next < end ? next : end;
+            for (int ib = 0; ib < SHORTLIST_PREFIX; ++ib) {
+                for (size_t tile = stripe; tile < stripe_end; ++tile) {
+                    matmul_tile(weights, activation, output, output_stride, tile, stripe_end,
+                                blocks, count, lookup, ib, ib + 1, true);
+                }
+            }
+            // The suffix is stored tile by tile. Resume each row's FMA order.
+            for (size_t tile = stripe; tile < stripe_end; ++tile) {
+                matmul_tile(weights, activation, output, output_stride, tile, end,
+                            blocks, count, lookup, SHORTLIST_PREFIX, blocks, true);
+            }
+            stripe = stripe_end;
         }
     } else {
         for (size_t tile = begin; tile < end; ++tile) {
