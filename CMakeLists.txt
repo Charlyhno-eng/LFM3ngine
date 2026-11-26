@@ -42,6 +42,11 @@ FetchContent_Declare(llama_cpp
     URL_HASH SHA256=2b37ffa871595f90b94164f6c510ad9a34bd7f94da21557cc9878587e163af37
 )
 FetchContent_MakeAvailable(llama_cpp)
+include(cmake/Lfm3Backend.cmake)
+mini_restrict_llama_to_lfm(llama)
+if(TARGET ggml-cpu AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    mini_tune_llama_cpu(ggml-cpu)
+endif()
 
 add_library(mini-engine STATIC src/engine.c)
 target_include_directories(mini-engine PUBLIC src)

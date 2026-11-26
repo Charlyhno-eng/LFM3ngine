@@ -1,4 +1,8 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "engine.h"
 
 #include <ggml-cpu.h>
@@ -9,9 +13,12 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 enum {
-    BATCH_SIZE = 64, FRAME_SIZE = 32, SYSTEM_SIZE = 96, MAX_AUTO_THREADS = 2,
+    BATCH_SIZE = 64, FRAME_SIZE = 32, SYSTEM_SIZE = 96, MAX_AUTO_THREADS = 4,
     TOP_K = 50, PENALTY_WINDOW = 64, THINK_LIMIT = 256,
     CHAT_SEQUENCE = 0, GENERATION_SEQUENCE = 1,
 };
@@ -44,6 +51,7 @@ struct MiniEngine {
     int start_count;
     int turn_count;
     int end_count;
+    int answer_prefix;
     int answer_count;
     int capacity;
     int position;
@@ -55,6 +63,21 @@ static double now(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec / 1000000000.0;
+}
+
+static int auto_threads(void)
+{
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+#ifdef __linux__
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        cpus = CPU_COUNT(&allowed);
+    }
+#endif
+    if (cpus <= 0) {
+        return 1;
+    }
+    return cpus < MAX_AUTO_THREADS ? (int)cpus : MAX_AUTO_THREADS;
 }
 
 static void log_error(enum ggml_log_level level, const char *text, void *data)
@@ -71,11 +94,11 @@ static bool continue_loading(float progress, void *data)
     return !atomic_load_explicit((atomic_bool *)data, memory_order_relaxed);
 }
 
-static bool init_chatml(MiniEngine *engine)
+static bool init_chatml(MiniEngine *engine, bool lfm3)
 {
     const char *chat = llama_model_chat_template(engine->model, NULL);
     if (!chat || !strstr(chat, "bos_token") || !strstr(chat, "<|im_start|>") ||
-        !strstr(chat, "<think></think>")) {
+        (lfm3 && !strstr(chat, "<think></think>"))) {
         return false;
     }
 
@@ -95,11 +118,17 @@ static bool init_chatml(MiniEngine *engine)
                                        engine->end, FRAME_SIZE, false, true);
     if (engine->system[0] == LLAMA_TOKEN_NULL || engine->system_count <= 0 ||
         engine->start_count <= 0 || engine->turn_count <= 0 || engine->end_count <= 0 ||
-        !llama_vocab_is_eog(vocab, engine->end[0]) ||
-        llama_tokenize(vocab, "<think>", 7, &engine->think_start, 1, false, true) != 1 ||
-        llama_tokenize(vocab, "</think>", 8, &engine->think_end, 1, false, true) != 1) {
+        !llama_vocab_is_eog(vocab, engine->end[0])) {
         return false;
     }
+    if (llama_tokenize(vocab, "<think>", 7, &engine->think_start, 1, false, true) != 1 ||
+        llama_tokenize(vocab, "</think>", 8, &engine->think_end, 1, false, true) != 1) {
+        engine->think_start = engine->think_end = LLAMA_TOKEN_NULL;
+        if (lfm3) {
+            return false;
+        }
+    }
+    engine->answer_prefix = lfm3 ? 2 : 0;
     ++engine->system_count;
     return true;
 }
@@ -129,16 +158,14 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     char arch[32] = {0};
     llama_model_meta_val_str(engine->model, "general.architecture", arch, sizeof(arch));
     engine->vocab = llama_model_get_vocab(engine->model);
-    *error = "A LiquidAI LFM3 text GGUF with its chat template is required.";
-    if (strcmp(arch, "lfm3") || !init_chatml(engine)) {
+    const bool lfm3 = strcmp(arch, "lfm3") == 0;
+    *error = "A Liquid AI LFM text GGUF with a compatible chat template is required.";
+    if ((!lfm3 && strcmp(arch, "lfm2") && strcmp(arch, "lfm2moe")) ||
+        !init_chatml(engine, lfm3)) {
         goto failed;
     }
 
-    int threads = options->threads;
-    if (!threads) {
-        const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-        threads = cpus > 0 && cpus < MAX_AUTO_THREADS ? (int)cpus : MAX_AUTO_THREADS;
-    }
+    const int threads = options->threads ? options->threads : auto_threads();
     struct llama_context_params context = llama_context_default_params();
     context.n_ctx = (uint32_t)options->context;
     context.n_batch = BATCH_SIZE;
@@ -146,8 +173,8 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     // Share the prompt between the chat and its temporary generation sequence.
     context.n_seq_max = 2;
     context.kv_unified = true;
-    context.n_outputs_max = context.n_seq_max;
     context.n_outputs_max_per_seq = 1;
+    context.n_outputs_max = context.n_seq_max;
     context.no_perf = true;
     context.n_threads = threads;
     context.n_threads_batch = threads;
@@ -156,7 +183,6 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     if (!engine->context) {
         goto failed;
     }
-
     struct ggml_threadpool_params pool = ggml_threadpool_params_default(threads);
     pool.poll = 0;
     engine->pool = ggml_threadpool_new(&pool);
@@ -177,8 +203,10 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     if (!engine->prompt || !engine->answer) {
         goto failed;
     }
-    engine->answer[0] = engine->think_start;
-    engine->answer[1] = engine->think_end;
+    if (engine->answer_prefix) {
+        engine->answer[0] = engine->think_start;
+        engine->answer[1] = engine->think_end;
+    }
 
     struct llama_sampler_chain_params sampling = llama_sampler_chain_default_params();
     sampling.no_perf = true;
@@ -226,7 +254,7 @@ void mini_reset(MiniEngine *engine)
 }
 
 static bool decode(MiniEngine *engine, llama_token *tokens, int count,
-                   llama_seq_id sequence, int position, bool output)
+                   llama_seq_id sequence, int position, bool output_last)
 {
     llama_pos positions[BATCH_SIZE];
     int32_t seq_counts[BATCH_SIZE];
@@ -241,13 +269,14 @@ static bool decode(MiniEngine *engine, llama_token *tokens, int count,
         seq_counts[i] = 1;
         sequences[i] = &sequence;
     }
-    logits[count - 1] = output;
+    logits[count - 1] = output_last;
     return llama_decode(engine->context, batch) == 0;
 }
 
 enum PrefillStatus { PREFILL_OK, PREFILL_STOPPED, PREFILL_FAILED };
 
-static enum PrefillStatus commit(MiniEngine *engine, llama_token *tokens, int count, atomic_bool *cancel)
+static enum PrefillStatus commit(MiniEngine *engine, llama_token *tokens, int count,
+                                 bool output_last, atomic_bool *cancel)
 {
     for (int offset = 0; offset < count; offset += BATCH_SIZE) {
         if (atomic_load_explicit(cancel, memory_order_relaxed)) {
@@ -255,7 +284,8 @@ static enum PrefillStatus commit(MiniEngine *engine, llama_token *tokens, int co
         }
         const int left = count - offset;
         const int batch_size = left < BATCH_SIZE ? left : BATCH_SIZE;
-        if (!decode(engine, tokens + offset, batch_size, CHAT_SEQUENCE, engine->position, false)) {
+        const bool logits = output_last && left == batch_size;
+        if (!decode(engine, tokens + offset, batch_size, CHAT_SEQUENCE, engine->position, logits)) {
             return PREFILL_FAILED;
         }
         for (int i = 0; i < batch_size; ++i) {
@@ -313,7 +343,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
 
     const int user_start = engine->system_count;
     const int question_start = user_start + engine->start_count;
-    const int answer_frame = 2 + engine->end_count;
+    const int answer_frame = engine->answer_prefix + engine->end_count;
     const int room = engine->capacity - question_start - engine->turn_count - answer_frame;
     if (room <= 0) {
         return result;
@@ -345,15 +375,15 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     const int previous_position = engine->position;
     enum PrefillStatus prefill = PREFILL_OK;
     if (engine->position) {
-        memcpy(engine->answer + 2 + engine->answer_count, engine->end,
+        memcpy(engine->answer + engine->answer_prefix + engine->answer_count, engine->end,
                sizeof(*engine->answer) * (size_t)engine->end_count);
-        prefill = commit(engine, engine->answer, previous_answer, cancel);
+        prefill = commit(engine, engine->answer, previous_answer, false, cancel);
     } else {
         memcpy(prompt, engine->system, sizeof(*prompt) * (size_t)user_start);
     }
     const int offset = previous_position ? user_start : 0;
     if (prefill == PREFILL_OK) {
-        prefill = commit(engine, prompt + offset, prompt_count - offset, cancel);
+        prefill = commit(engine, prompt + offset, prompt_count - offset, !engine->answer_prefix, cancel);
     }
     if (prefill == PREFILL_FAILED) {
         goto decoding_failed;
@@ -374,17 +404,18 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
         llama_sampler_accept(engine->sampler, engine->recent[i % PENALTY_WINDOW]);
     }
 
-    // LFM3's next turn drops previous reasoning. Generate on a temporary
+    // The next turn drops previous reasoning. Generate on a temporary
     // sequence so the committed attention and convolution state stays clean.
     llama_synchronize(engine->context);
     llama_memory_t memory = llama_get_memory(engine->context);
     llama_memory_seq_cp(memory, CHAT_SEQUENCE, GENERATION_SEQUENCE, -1, -1);
     int position = engine->position;
-    // LFM3's direct-answer template starts with an empty reasoning block.
+    // LFM3 starts with an empty reasoning block. LFM2 starts from the prompt logits.
     llama_token input[] = { engine->think_start, engine->think_end };
-    int input_count = 2;
-    llama_sampler_accept(engine->sampler, input[0]);
-    llama_sampler_accept(engine->sampler, input[1]);
+    int input_count = engine->answer_prefix;
+    for (int i = 0; i < input_count; ++i) {
+        llama_sampler_accept(engine->sampler, input[i]);
+    }
     bool thinking = false;
     int limit = engine->capacity - position - answer_frame + 1;
     if (limit > engine->max_tokens) {
@@ -399,7 +430,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
             result.status = MINI_STOPPED;
             break;
         }
-        if (!decode(engine, input, input_count, GENERATION_SEQUENCE, position, true)) {
+        if (input_count && !decode(engine, input, input_count, GENERATION_SEQUENCE, position, true)) {
             goto decoding_failed;
         }
         position += input_count;
@@ -421,11 +452,11 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
             continue;
         }
         const llama_token token = llama_sampler_sample(engine->sampler, engine->context, -1);
-        input[0] = token;
         if (llama_vocab_is_eog(engine->vocab, token)) {
             result.status = MINI_DONE;
             break;
         }
+        input[0] = token;
 
         const double sampled = now();
         if (++result.stats.tokens == 1) {
@@ -443,7 +474,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
         if (thinking || token == engine->think_end) {
             output("", 0, result.stats, data);
         } else {
-            engine->answer[2 + engine->answer_count++] = token;
+            engine->answer[engine->answer_prefix + engine->answer_count++] = token;
             if (!emit_token(engine, token, result.stats, output, data)) {
                 result.error = "Insufficient memory to display the response.";
                 break;

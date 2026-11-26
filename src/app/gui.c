@@ -2,6 +2,7 @@
 #include "gui.h"
 #include "engine_module.h"
 #include "markdown.h"
+#include "options.h"
 
 #include <dlfcn.h>
 #include <gtk/gtk.h>
@@ -111,6 +112,7 @@ typedef struct {
     GtkLabel *model_name;
     GtkWidget *open_model;
     char *model_path;
+    const char *default_model;
     GtkWidget *scroller;
     GtkTextView *transcript;
     GtkTextBuffer *buffer;
@@ -178,6 +180,9 @@ static void show_model_state(Gui *gui, const char *error)
         gtk_label_set_text(gui->welcome_detail, loading ?
                            "You can send your first question while the model loads." :
                            error ? error : "Load a local model to start a conversation.");
+        gtk_button_set_label(GTK_BUTTON(gui->choose_model),
+                             gui->phase == NO_MODEL && gui->default_model ?
+                             "Open default model" : "Choose a GGUF model…");
         gtk_widget_set_visible(gui->choose_model, !loading);
     }
     gtk_widget_set_visible(GTK_WIDGET(gui->rate), loaded);
@@ -596,6 +601,16 @@ static void choose_model(GtkButton *button, gpointer data)
     gtk_native_dialog_show(gui->chooser);
 }
 
+static void open_welcome_model(GtkButton *button, gpointer data)
+{
+    Gui *gui = data;
+    if (gui->phase == NO_MODEL && gui->default_model) {
+        load_model(gui, g_strdup(gui->default_model));
+    } else {
+        choose_model(button, data);
+    }
+}
+
 #ifdef MINI_X11_WELCOME
 int mini_pick_model(unsigned long parent, int result_fd)
 {
@@ -832,7 +847,7 @@ static void create_welcome(Gui *gui)
     gtk_widget_set_halign(gui->choose_model, GTK_ALIGN_CENTER);
     gtk_widget_set_margin_top(gui->choose_model, 6);
     gtk_box_pack_start(GTK_BOX(gui->welcome), gui->choose_model, false, false, 0);
-    g_signal_connect(gui->choose_model, "clicked", G_CALLBACK(choose_model), gui);
+    g_signal_connect(gui->choose_model, "clicked", G_CALLBACK(open_welcome_model), gui);
 }
 
 int mini_gui(const MiniOptions *options, const char *initial_model)
@@ -844,6 +859,7 @@ int mini_gui(const MiniOptions *options, const char *initial_model)
 
     Gui gui = {
         .options = options,
+        .default_model = mini_default_model(),
         .incoming = g_string_new(NULL),
         .reply = g_string_new(NULL),
         .page_size = sysconf(_SC_PAGESIZE),

@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "options.h"
+
 #include <X11/keysym.h>
 #include <xcb/xcb.h>
 
@@ -35,6 +37,7 @@ typedef struct {
     int width, height;
     int button_x, button_y;
     bool focused, hover, pressed, picker_failed;
+    const char *default_model;
     pid_t picker;
     int result_fd;
     char resources[64];
@@ -185,8 +188,8 @@ static void draw(Welcome *w)
          w->focused && !w->picker ? FOCUS : BORDER);
     fill(w, w->button_x + 1, w->button_y + 1, BUTTON_WIDTH - 2, BUTTON_HEIGHT - 2, 7,
          w->picker ? CARD : w->hover ? HOVER : BUTTON);
-    label(w, &w->text, center, w->button_y + 27,
-          w->picker ? "Selecting a model..." : "Choose a GGUF model", TEXT);
+    const char *action = w->default_model ? "Open default model" : "Choose a GGUF model";
+    label(w, &w->text, center, w->button_y + 27, w->picker ? "Selecting a model..." : action, TEXT);
     if (w->picker_failed) {
         label(w, &w->text, center, y + 170, "Could not open the model chooser. Try again.", ERROR);
     }
@@ -390,6 +393,11 @@ static bool handle_event(Welcome *w, const xcb_generic_event_t *event, const cha
         return true;
     }
     if (open && !w->picker) {
+        if (w->default_model) {
+            execl(gtk, gtk, "--model", w->default_model, (char *)NULL);
+            perror(gtk);
+            w->default_model = NULL;
+        }
         start_picker(w, gtk);
     }
     draw(w);
@@ -502,7 +510,10 @@ static bool configure_window(Welcome *w, const xcb_screen_t *screen)
 
 static int show_welcome(xcb_connection_t *connection, const xcb_screen_t *screen, const char *gtk)
 {
-    Welcome w = { .connection = connection, .width = 800, .height = 560, .result_fd = -1 };
+    Welcome w = {
+        .connection = connection, .width = 800, .height = 560, .result_fd = -1,
+        .default_model = mini_default_model(),
+    };
     if (!load_font(connection, &w.text, "-*-helvetica-medium-r-normal--14-*-*-*-*-*-iso8859-1") &&
         !load_font(connection, &w.text, "fixed")) {
         return 1;

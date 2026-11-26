@@ -21,7 +21,7 @@ int main(int argc, char **argv)
     char *path = NULL;
     size_t path_capacity = 0;
     const bool interactive = isatty(STDIN_FILENO);
-    options.model_path = getenv("MINI_MODEL");
+    options.model_path = mini_default_model();
     if (!options.model_path || !*options.model_path) {
         if (interactive) {
             fputs("GGUF model path: ", stderr);

@@ -7,17 +7,22 @@ Build commands are in the [root README](../README.md).
 
 ## Graphical chat
 
-Use the launch command in the [root README](../README.md). The welcome screen
-shows **No model loaded**. Click **Choose a GGUF model** and select a file.
-On X11 the welcome screen opens before GTK. The first file chooser runs
-in a short-lived process, so canceling it returns to the same welcome
-screen. Selecting a file opens the GTK chat. Wayland, active accessibility
-settings, and explicit `GTK_USE_PORTAL=1` use the GTK welcome screen.
+Use the launch command in the [root README](../README.md). Click **Open
+default model** to load the local LFM3 file directly when it is available.
+Set `MINI_MODEL` to select a different file at launch. If the local file
+is missing, the welcome screen offers **Choose a GGUF model…**.
+On X11 the welcome screen opens before GTK. When a file chooser is needed,
+it runs in a short-lived process, so canceling returns to the welcome screen.
+Wayland, active accessibility settings, and explicit `GTK_USE_PORTAL=1`
+use the GTK welcome screen.
 On X11 the launcher checks accessibility status if the display advertises
 an AT-SPI bus. Set `MINI_GTK_WELCOME=1` to request the GTK welcome screen.
 
-Select the LiquidAI LFM3 1.7B text GGUF in the model chooser. The tested file
-is `LFM3-1.7B-Q4_K_M.gguf`. The active filename appears above the conversation.
+The default path is
+`/home/charly/Documents/Autres/IA-models/LFM3-1.7B-Q4_K_M.gguf`.
+The chat accepts Liquid AI text GGUFs with a compatible chat template for
+LFM3, LFM2 and LFM2.5, including the LFM2 MoE architecture. The active
+filename appears above the conversation.
 The chat formats Markdown in assistant replies as they arrive, including
 headings, bold, italics, lists, block quotes, and code.
 
@@ -47,8 +52,6 @@ cmake --build build-x11-musl --target mini-inference --parallel 4
 ./build-x11-musl/mini-inference
 ```
 
-See the [idle memory measurements](optimization/README.md#static-xcb-and-musl-welcome-screen).
-
 ## Response length
 
 LFM3 uses its direct-answer chat template. The transcript displays the answer
@@ -66,9 +69,10 @@ cmake --build build-cli-verified --target mini-inference --parallel 4
 ./build-cli-verified/mini-inference
 ```
 
-Enter the GGUF path at the first prompt or set the `MINI_MODEL` environment
-variable before launch. The terminal build then reads one question per line
-and keeps the conversation across questions. Press Ctrl+D to exit.
+The terminal loads the same default file when available. Set `MINI_MODEL`
+to override it. If the local file is missing, the terminal asks for a GGUF
+path. It then reads one question per line and keeps the conversation across
+questions. Press Ctrl+D to exit.
 
 ```sh
 MINI_MODEL="/path/to/model.gguf" ./build-cli-verified/mini-inference
