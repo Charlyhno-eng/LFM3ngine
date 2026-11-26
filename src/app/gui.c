@@ -128,6 +128,7 @@ typedef struct {
     GtkWidget *clear;
     GtkLabel *status;
     GtkLabel *rate;
+    GtkLabel *ttft;
     GtkLabel *ram;
     GtkLabel *cpu;
     Phase phase;
@@ -185,6 +186,7 @@ static void show_model_state(Gui *gui, const char *error)
         gtk_widget_set_visible(gui->choose_model, !loading);
     }
     gtk_widget_set_visible(GTK_WIDGET(gui->rate), loaded);
+    gtk_widget_set_visible(GTK_WIDGET(gui->ttft), loaded);
     if (gui->composer) {
         gtk_widget_set_visible(gui->model_bar, loaded);
         gtk_widget_set_visible(gui->scroller, loaded);
@@ -216,13 +218,19 @@ static void append(Gui *gui, const char *text, const char *tag)
     }
 }
 
-static void show_rate(Gui *gui, MiniStats stats)
+static void show_stats(Gui *gui, MiniStats stats)
 {
+    char label[80];
+    if (stats.tokens > 0) {
+        g_snprintf(label, sizeof(label), "TTFT %.2f s", stats.first_seconds);
+        gtk_label_set_text(gui->ttft, label);
+    } else {
+        gtk_label_set_text(gui->ttft, "TTFT —");
+    }
     if (stats.tokens < 2) {
         gtk_label_set_text(gui->rate, "— tok/s");
         return;
     }
-    char label[80];
     g_snprintf(label, sizeof(label), "%.1f tok/s  ·  %d tokens", stats.tokens_per_second, stats.tokens);
     gtk_label_set_text(gui->rate, label);
 }
@@ -288,7 +296,7 @@ static void start_question(Gui *gui, char *question)
     g_mutex_unlock(&gui->lock);
 
     gtk_label_set_text(gui->status, "Generating…");
-    show_rate(gui, (MiniStats){0});
+    show_stats(gui, (MiniStats){0});
     refresh_controls(gui);
 }
 
@@ -317,7 +325,7 @@ static gboolean apply_update(gpointer data)
             gtk_text_view_scroll_mark_onscreen(gui->transcript, gui->bottom);
         }
     }
-    show_rate(gui, result.stats);
+    show_stats(gui, result.stats);
 
     if (phase == gui->phase) {
         return G_SOURCE_REMOVE;
@@ -540,7 +548,7 @@ static void load_model(Gui *gui, char *path)
     gui->phase = LOADING;
     gtk_text_buffer_set_text(gui->buffer, "", 0);
     gtk_label_set_text(gui->status, "");
-    show_rate(gui, (MiniStats){0});
+    show_stats(gui, (MiniStats){0});
     show_model_state(gui, NULL);
     refresh_controls(gui);
     gtk_widget_grab_focus(GTK_WIDGET(gui->entry));
@@ -722,7 +730,7 @@ static void new_chat(GtkButton *button, gpointer data)
     g_mutex_unlock(&gui->lock);
     gtk_text_buffer_set_text(gui->buffer, "", 0);
     gtk_label_set_text(gui->status, "Ready");
-    show_rate(gui, (MiniStats){0});
+    show_stats(gui, (MiniStats){0});
     refresh_controls(gui);
     gtk_widget_grab_focus(GTK_WIDGET(gui->entry));
 }
@@ -902,6 +910,9 @@ int mini_gui(const MiniOptions *options, const char *initial_model)
     gtk_box_pack_start(GTK_BOX(footer), GTK_WIDGET(gui.status), true, true, 0);
     gui.rate = GTK_LABEL(gtk_label_new("— tok/s"));
     gtk_box_pack_end(GTK_BOX(footer), GTK_WIDGET(gui.rate), false, false, 0);
+    gui.ttft = GTK_LABEL(gtk_label_new("TTFT —"));
+    gtk_widget_set_tooltip_text(GTK_WIDGET(gui.ttft), "Time from the start of inference to the first generated token.");
+    gtk_box_pack_end(GTK_BOX(footer), GTK_WIDGET(gui.ttft), false, false, 0);
     gui.cpu = GTK_LABEL(gtk_label_new("CPU —"));
     gtk_widget_set_tooltip_text(GTK_WIDGET(gui.cpu), "Process CPU usage. 100% equals one fully utilized logical CPU.");
     gtk_box_pack_end(GTK_BOX(footer), GTK_WIDGET(gui.cpu), false, false, 0);
