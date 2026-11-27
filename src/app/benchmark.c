@@ -18,6 +18,7 @@ static void usage(FILE *stream, const char *program)
             "  -s, --seed N          Seed for reproducible runs\n"
             "  -g, --greedy          Select the most likely token for benchmarking\n"
             "  -p, --prompt TEXT     Ask a question in the terminal\n"
+            "      --report-every N  Report decode throughput every N token intervals\n"
 #ifdef MINI_SPECULATIVE_BENCH
             "      --spec-width N    Verify up to N positions (2 to 4) per batch\n"
             "      --skip-ffn MASK   Hex bitmask of FFN layers to skip in the draft\n"
@@ -40,6 +41,31 @@ static bool parse_number(const char *text, unsigned long minimum, unsigned long 
     }
     *value = number;
     return true;
+}
+
+typedef struct {
+    int interval;
+    int last_token;
+    double last_seconds;
+} DecodeReport;
+
+static void report_output(const char *bytes, size_t length, MiniStats stats, void *data)
+{
+    DecodeReport *report = data;
+    mini_print_output(bytes, length, stats, NULL);
+    const int intervals = stats.tokens - report->last_token;
+    if (intervals < report->interval || stats.tokens_per_second <= 0.0) {
+        return;
+    }
+    // The overall rate measures the intervals after the first token.
+    const double elapsed = (stats.tokens - 1) / stats.tokens_per_second;
+    const double duration = elapsed - report->last_seconds;
+    if (duration > 0.0) {
+        fprintf(stderr, "Decode %d-%d | %.2f tok/s\n", report->last_token + 1, stats.tokens,
+                intervals / duration);
+        report->last_token = stats.tokens;
+        report->last_seconds = elapsed;
+    }
 }
 
 #ifdef MINI_SPECULATIVE_BENCH
@@ -72,8 +98,9 @@ int main(int argc, char **argv)
 #endif
     };
     const char *question = NULL;
+    DecodeReport report = { .last_token = 1 };
+    enum { REPORT_EVERY = 256, SPEC_WIDTH, SKIP_FFN };
 #ifdef MINI_SPECULATIVE_BENCH
-    enum { SPEC_WIDTH = 256, SKIP_FFN };
     bool has_mask = false;
 #endif
     const struct option flags[] = {
@@ -84,6 +111,7 @@ int main(int argc, char **argv)
         { "seed", required_argument, NULL, 's' },
         { "greedy", no_argument, NULL, 'g' },
         { "prompt", required_argument, NULL, 'p' },
+        { "report-every", required_argument, NULL, REPORT_EVERY },
 #ifdef MINI_SPECULATIVE_BENCH
         { "spec-width", required_argument, NULL, SPEC_WIDTH },
         { "skip-ffn", required_argument, NULL, SKIP_FFN },
@@ -114,6 +142,10 @@ int main(int argc, char **argv)
             break;
         case 'g': options.greedy = true; break;
         case 'p': question = optarg; break;
+        case REPORT_EVERY:
+            if (!parse_number(optarg, 1, 32768, &n)) goto invalid;
+            report.interval = (int)n;
+            break;
 #ifdef MINI_SPECULATIVE_BENCH
         case SPEC_WIDTH:
             if (!parse_number(optarg, 2, 4, &n)) goto invalid;
@@ -155,7 +187,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s (%s)\n", error, options.model_path);
         return 1;
     }
-    const MiniResult result = mini_generate(engine, question, &cancel, mini_print_output, NULL);
+    const MiniResult result = mini_generate(engine, question, &cancel,
+                                           report.interval ? report_output : mini_print_output, &report);
     mini_close(engine);
     mini_report_stats(result.stats);
 #ifdef MINI_SPECULATIVE_BENCH

@@ -17,7 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { TRANSCRIPT_CHARS = 65536, PROMPT_HISTORY_LIMIT = 100 };
+enum { TRANSCRIPT_CHARS = 65536, PROMPT_HISTORY_LIMIT = 100, RATE_WINDOW = 32 };
 
 static const char chat_css[] =
     "window.mini-chat {"
@@ -152,6 +152,7 @@ typedef struct {
     guint update_id;
     Phase worker_phase;
     MiniResult result;
+    double recent_rate;
     GString *incoming;
 } Gui;
 
@@ -218,7 +219,7 @@ static void append(Gui *gui, const char *text, const char *tag)
     }
 }
 
-static void show_stats(Gui *gui, MiniStats stats)
+static void show_stats(Gui *gui, MiniStats stats, double recent_rate)
 {
     char label[80];
     if (stats.tokens > 0) {
@@ -231,7 +232,11 @@ static void show_stats(Gui *gui, MiniStats stats)
         gtk_label_set_text(gui->rate, "— tok/s");
         return;
     }
-    g_snprintf(label, sizeof(label), "%.1f tok/s  ·  %d tokens", stats.tokens_per_second, stats.tokens);
+    if (recent_rate > 0.0) {
+        g_snprintf(label, sizeof(label), "%.1f tok/s  ·  %d tokens", recent_rate, stats.tokens);
+    } else {
+        g_snprintf(label, sizeof(label), "%.1f tok/s avg  ·  %d tokens", stats.tokens_per_second, stats.tokens);
+    }
     gtk_label_set_text(gui->rate, label);
 }
 
@@ -296,7 +301,7 @@ static void start_question(Gui *gui, char *question)
     g_mutex_unlock(&gui->lock);
 
     gtk_label_set_text(gui->status, "Generating…");
-    show_stats(gui, (MiniStats){0});
+    show_stats(gui, (MiniStats){0}, 0.0);
     refresh_controls(gui);
 }
 
@@ -307,6 +312,7 @@ static gboolean apply_update(gpointer data)
     gui->update_id = 0;
     const Phase phase = gui->worker_phase;
     const MiniResult result = gui->result;
+    const double recent_rate = gui->recent_rate;
     char *text = NULL;
     if (gui->incoming->len) {
         text = g_strdup(gui->incoming->str);
@@ -325,7 +331,7 @@ static gboolean apply_update(gpointer data)
             gtk_text_view_scroll_mark_onscreen(gui->transcript, gui->bottom);
         }
     }
-    show_stats(gui, result.stats);
+    show_stats(gui, result.stats, phase == GENERATING ? recent_rate : 0.0);
 
     if (phase == gui->phase) {
         return G_SOURCE_REMOVE;
@@ -378,6 +384,8 @@ typedef struct {
     GString *bytes;
     gint64 last_update;
     bool sent_text;
+    double token_times[RATE_WINDOW];
+    double recent_rate;
 } Stream;
 
 static void flush_output(Stream *stream, MiniStats stats, bool final)
@@ -408,6 +416,7 @@ static void flush_output(Stream *stream, MiniStats stats, bool final)
         g_string_erase(bytes, 0, (gssize)length);
     }
     gui->result.stats = stats;
+    gui->recent_rate = stream->recent_rate;
     queue_update(gui);
     g_mutex_unlock(&gui->lock);
 }
@@ -415,6 +424,19 @@ static void flush_output(Stream *stream, MiniStats stats, bool final)
 static void receive_output(const char *bytes, size_t length, MiniStats stats, void *data)
 {
     Stream *stream = data;
+    const int intervals = stats.tokens - 1;
+    const int slot = intervals % RATE_WINDOW;
+    if (intervals == 0) {
+        stream->token_times[slot] = 0.0;
+    } else if (stats.tokens_per_second > 0.0) {
+        // Recover the engine's elapsed decode time, excluding the first token.
+        const double elapsed = intervals / stats.tokens_per_second;
+        const double window = elapsed - stream->token_times[intervals < RATE_WINDOW ? 0 : slot];
+        if (window > 0.0) {
+            stream->recent_rate = MIN(intervals, RATE_WINDOW) / window;
+        }
+        stream->token_times[slot] = elapsed;
+    }
     g_string_append_len(stream->bytes, bytes, (gssize)length);
     const gint64 now = g_get_monotonic_time();
     if ((length && !stream->sent_text) || now - stream->last_update >= 100000) {
@@ -469,6 +491,7 @@ static gpointer run_worker(gpointer data)
 
         stream.last_update = 0;
         stream.sent_text = false;
+        stream.recent_rate = 0.0;
         const MiniResult result = api->generate(engine, question, &gui->cancel, receive_output, &stream);
         flush_output(&stream, result.stats, true);
         g_free(question);
@@ -548,7 +571,7 @@ static void load_model(Gui *gui, char *path)
     gui->phase = LOADING;
     gtk_text_buffer_set_text(gui->buffer, "", 0);
     gtk_label_set_text(gui->status, "");
-    show_stats(gui, (MiniStats){0});
+    show_stats(gui, (MiniStats){0}, 0.0);
     show_model_state(gui, NULL);
     refresh_controls(gui);
     gtk_widget_grab_focus(GTK_WIDGET(gui->entry));
@@ -730,7 +753,7 @@ static void new_chat(GtkButton *button, gpointer data)
     g_mutex_unlock(&gui->lock);
     gtk_text_buffer_set_text(gui->buffer, "", 0);
     gtk_label_set_text(gui->status, "Ready");
-    show_stats(gui, (MiniStats){0});
+    show_stats(gui, (MiniStats){0}, 0.0);
     refresh_controls(gui);
     gtk_widget_grab_focus(GTK_WIDGET(gui->entry));
 }
@@ -909,6 +932,8 @@ int mini_gui(const MiniOptions *options, const char *initial_model)
     gtk_label_set_ellipsize(gui.status, PANGO_ELLIPSIZE_END);
     gtk_box_pack_start(GTK_BOX(footer), GTK_WIDGET(gui.status), true, true, 0);
     gui.rate = GTK_LABEL(gtk_label_new("— tok/s"));
+    gtk_widget_set_tooltip_text(GTK_WIDGET(gui.rate),
+        "Speed over the last 32 token intervals during generation, and the average afterward.");
     gtk_box_pack_end(GTK_BOX(footer), GTK_WIDGET(gui.rate), false, false, 0);
     gui.ttft = GTK_LABEL(gtk_label_new("TTFT —"));
     gtk_widget_set_tooltip_text(GTK_WIDGET(gui.ttft), "Time from the start of inference to the first generated token.");

@@ -412,7 +412,7 @@ endfunction()
 function(mini_replace_attention_code variable before after)
     string(FIND "${${variable}}" "${before}" position)
     if(position EQUAL -1)
-        message(FATAL_ERROR "Review the LFM3 Q8 attention kernel when updating llama.cpp.")
+        message(FATAL_ERROR "Review the LFM3 attention kernels when updating llama.cpp.")
     endif()
     string(REPLACE "${before}" "${after}" code "${${variable}}")
     set(${variable} "${code}" PARENT_SCOPE)
@@ -511,7 +511,8 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
 
     set(grouped_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
     set(insert "#include \"vec.h\"\n")
-    mini_replace_attention_code(code "${insert}" "${insert}#include \"lfm3_q8_attention.h\"\n")
+    mini_replace_attention_code(code "${insert}"
+        "${insert}#include \"lfm3_f16_attention.h\"\n#include \"lfm3_q8_attention.h\"\n")
 
     set(before [=[        if (ic_start < nek1) {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
@@ -519,7 +520,12 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
                     params, dst, q_head, q_head + 1, ic_start, ic_end,
                     chunk_partials, partial_stride);
             }]=])
-    set(after [=[        if (ic_start < nek1) {
+    set(after [=[        bool f16_grouped = false;
+#if MINI_F16_GROUPED_ATTENTION
+        f16_grouped = k->type == GGML_TYPE_F16 &&
+            mini_f16_attention_group(dst, ith, nth, chunk_size, partials_base);
+#endif
+        if (!f16_grouped && ic_start < nek1) {
             bool grouped = false;
 #if MINI_Q8_GROUPED_ATTENTION
             grouped = k->type == GGML_TYPE_Q8_0 &&
@@ -533,12 +539,20 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
                 }
             }]=])
     mini_replace_attention_code(code "${before}" "${after}")
+    set(before [=[        } else {
+            for (int64_t q_head = 0; q_head < neq2; q_head++) {
+                float * q_partials = chunk_partials + q_head * partial_stride;]=])
+    set(after [=[        } else if (!f16_grouped) {
+            for (int64_t q_head = 0; q_head < neq2; q_head++) {
+                float * q_partials = chunk_partials + q_head * partial_stride;]=])
+    mini_replace_attention_code(code "${before}" "${after}")
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-ops-lfm3.cpp")
     file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${code}" @ONLY)
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES INCLUDE_DIRECTORIES "${grouped_dir}")
     list(REMOVE_ITEM sources "${cpu_source}")
-    list(APPEND sources "${generated_source}" "${grouped_dir}/lfm3_q8_attention.cpp")
+    list(APPEND sources "${generated_source}" "${grouped_dir}/lfm3_q8_attention.cpp"
+        "${grouped_dir}/lfm3_f16_attention.cpp")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
