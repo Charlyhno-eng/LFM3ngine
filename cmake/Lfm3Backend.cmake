@@ -132,12 +132,38 @@ function(mini_tune_llama_cpu target)
     get_target_property(sources ${target} SOURCES)
     set(cpu_source "ggml-cpu/ggml-cpu.c")
     set(stock_schedule "if (nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {")
+    set(chunk_setup "    // Now select a reasonable chunk size.")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${cpu_source}")
     file(READ "${source_dir}/${cpu_source}" cpu_code)
     string(FIND "${cpu_code}" "${stock_schedule}" schedule_pos)
-    if(NOT cpu_source IN_LIST sources OR schedule_pos EQUAL -1)
+    string(FIND "${cpu_code}" "${chunk_setup}" chunk_pos)
+    if(NOT cpu_source IN_LIST sources OR schedule_pos EQUAL -1 OR chunk_pos EQUAL -1)
         message(FATAL_ERROR "Review the single-token CPU schedule when updating llama.cpp.")
     endif()
+
+    set(shared_tail [=[    if (!params->use_ref && nr1 == 1 && nth == 4 && nr0 >= 2048 &&
+            (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) && !ggml_is_numa()) {
+        // Keep most weight reads contiguous. Workers that finish their prefix
+        // claim smaller chunks from the remaining eighth of the matrix.
+        const int64_t prefix = nr0 * 7 / (8 * nth * 16) * 16;
+        const int64_t tail = prefix * nth;
+        const int64_t chunk = MAX(32, (nr0 - tail) / (4 * nth * 16) * 16);
+        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, 1,
+                prefix * ith, prefix * (ith + 1), 0, 1);
+        for (;;) {
+            // The quantization barrier above publishes current_chunk = nth.
+            const int64_t next = ggml_threadpool_chunk_add(params->threadpool, 1) - nth;
+            const int64_t start = tail + next * chunk;
+            if (start >= nr0) {
+                return;
+            }
+            ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, 1,
+                    start, MIN(start + chunk, nr0), 0, 1);
+        }
+    }
+
+]=])
+    string(REPLACE "${chunk_setup}" "${shared_tail}${chunk_setup}" cpu_code "${cpu_code}")
 
     # For a single activation row, give each worker one contiguous weight range.
     # Keep upstream's dynamic dispatch for batched inference and wider pools.
@@ -147,6 +173,44 @@ function(mini_tune_llama_cpu target)
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-lfm3.c")
     file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${cpu_code}" @ONLY)
     list(REMOVE_ITEM sources "${cpu_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
+function(mini_unroll_x86_k_quants target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(quant_dir "ggml-cpu/arch/x86")
+    set(quant_source "${quant_dir}/quants.c")
+    if(NOT quant_source IN_LIST sources)
+        message(FATAL_ERROR "Review the x86 quantized kernels when updating llama.cpp.")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${quant_source}")
+    file(READ "${source_dir}/${quant_source}" quant_code)
+    foreach(quant q4 q6)
+        string(FIND "${quant_code}" "\nvoid ggml_vec_dot_${quant}_K_q8_K(" kernel_start)
+        if(kernel_start EQUAL -1)
+            message(FATAL_ERROR "Could not locate the ${quant}_K x86 dot product.")
+        endif()
+        string(SUBSTRING "${quant_code}" ${kernel_start} -1 kernel)
+        string(FIND "${kernel}" "\n#if defined __AVX2__" avx2_start)
+        string(FIND "${kernel}" "\n#elif defined __AVX__" avx2_end)
+        string(REGEX MATCH "\n +for \\(int i = 0; i < nb; \\+\\+i\\) \\{" block_loop "${kernel}")
+        string(FIND "${kernel}" "${block_loop}" loop_start)
+        if(avx2_start EQUAL -1 OR loop_start LESS_EQUAL avx2_start OR loop_start GREATER_EQUAL avx2_end)
+            message(FATAL_ERROR "Review the ${quant}_K AVX2 block loop when updating llama.cpp.")
+        endif()
+        math(EXPR loop_start "${kernel_start} + ${loop_start}")
+        string(SUBSTRING "${quant_code}" 0 ${loop_start} before_loop)
+        string(SUBSTRING "${quant_code}" ${loop_start} -1 from_loop)
+        set(quant_code "${before_loop}\n#if defined(__AVX512F__)\n#pragma GCC unroll 4\n#endif${from_loop}")
+    endforeach()
+
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-x86-quants-lfm3.c")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${quant_code}" @ONLY)
+    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
+        PROPERTIES INCLUDE_DIRECTORIES "${source_dir}/${quant_dir}")
+    list(REMOVE_ITEM sources "${quant_source}")
     list(APPEND sources "${generated_source}")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
