@@ -14,3 +14,4 @@
 - [Optimisations CPU inspirées d’OpenSet LLM](optimization/lfm3-openset-cpu-2026-11-27.md) mesure la prélecture des poids, les produits Q4_K par groupes de lignes et le partage du cache d’attention.
 - [Débit de génération avec les réglages par défaut](optimization/lfm3-debit-par-defaut-2026-11-27.md) mesure l’échantillonnage et plusieurs noyaux sur un récit, une explication et du code.
 - [Répartition des projections CPU](optimization/lfm3-projections-cpu-2026-11-27.md) mesure le partage du travail entre threads et le déroulage Q4_K/Q6_K sur des réponses naturelles.
+- [Prélecture et décompactage des poids sur CPU](optimization/lfm3-prefetch-cpu-2026-11-27.md) mesure la prélecture des pages du GGUF et le décompactage SIMD des échelles Q4_K.

@@ -133,13 +133,46 @@ function(mini_tune_llama_cpu target)
     set(cpu_source "ggml-cpu/ggml-cpu.c")
     set(stock_schedule "if (nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {")
     set(chunk_setup "    // Now select a reasonable chunk size.")
+    set(row_tiling "    // block-tiling attempt")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${cpu_source}")
     file(READ "${source_dir}/${cpu_source}" cpu_code)
     string(FIND "${cpu_code}" "${stock_schedule}" schedule_pos)
     string(FIND "${cpu_code}" "${chunk_setup}" chunk_pos)
-    if(NOT cpu_source IN_LIST sources OR schedule_pos EQUAL -1 OR chunk_pos EQUAL -1)
-        message(FATAL_ERROR "Review the single-token CPU schedule when updating llama.cpp.")
+    string(FIND "${cpu_code}" "${row_tiling}" tiling_pos)
+    if(NOT cpu_source IN_LIST sources OR schedule_pos EQUAL -1 OR chunk_pos EQUAL -1 OR tiling_pos EQUAL -1)
+        message(FATAL_ERROR "Review the single-token CPU projections when updating llama.cpp.")
     endif()
+
+    set(prefetch_rows [=[#if defined(__AVX512F__)
+    if (!params->use_ref && num_rows_per_vec_dot == 1 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K)) {
+        const char * weights = src0->data;
+        float * out = dst->data;
+        const int64_t lookahead = 2;
+        const int64_t prefetch_end = MIN(ir0_end, ne01 - lookahead);
+        const uintptr_t page_mask = ~(uintptr_t) (4096 - 1);
+        uintptr_t next = (uintptr_t) weights + (ir0_start + lookahead) * nb01;
+        uintptr_t prev_page = (next - nb01) & page_mask;
+        int64_t row = ir0_start;
+
+        // Start each new weight page ahead of the sequential reads within it.
+        for (; row < prefetch_end; ++row, next += nb01) {
+            const uintptr_t page = next & page_mask;
+            if (page != prev_page) {
+                _mm_prefetch((const char *) page, _MM_HINT_NTA);
+                prev_page = page;
+            }
+            vec_dot(ne00, out + row, 0, weights + row * nb01, 0, wdata, 0, 1);
+        }
+        for (; row < ir0_end; ++row) {
+            vec_dot(ne00, out + row, 0, weights + row * nb01, 0, wdata, 0, 1);
+        }
+        return;
+    }
+#endif
+
+]=])
+    string(REPLACE "${row_tiling}" "${prefetch_rows}${row_tiling}" cpu_code "${cpu_code}")
 
     set(shared_tail [=[    if (!params->use_ref && nr1 == 1 && nth == 4 && nr0 >= 2048 &&
             (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) && !ggml_is_numa()) {
@@ -177,7 +210,60 @@ function(mini_tune_llama_cpu target)
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
-function(mini_unroll_x86_k_quants target)
+function(mini_vectorize_q4_k_scales variable kernel_start)
+    set(code "${${variable}}")
+    string(SUBSTRING "${code}" ${kernel_start} -1 kernel)
+    string(FIND "${kernel}" "\n#elif defined __AVX__" avx_end)
+    if(avx_end EQUAL -1)
+        message(FATAL_ERROR "Review the Q4_K SIMD scale unpacking when updating llama.cpp.")
+    endif()
+    string(SUBSTRING "${kernel}" 0 ${avx_end} avx2)
+    string(SUBSTRING "${kernel}" ${avx_end} -1 fallback)
+
+    set(scalars [=[    static const uint32_t kmask1 = 0x3f3f3f3f;
+    static const uint32_t kmask2 = 0x0f0f0f0f;
+    static const uint32_t kmask3 = 0x03030303;
+
+    uint32_t utmp[4];]=])
+    set(stock [=[        memcpy(utmp, x[i].scales, 12);
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = utmp[1] & kmask1;
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= kmask1;
+
+        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));]=])
+    set(vector [=[        // Bytes 0..7 contain the first scales/mins and the top two bits
+        // of the rest. Bytes 8..11 contain the remaining low nibbles.
+        // The unaligned load also reads the first four weight bytes.
+        const __m128i packed = _mm_loadu_si128((const __m128i *) x[i].scales);
+        const __m128i low_order = _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11);
+        const __m128i high_order = _mm_setr_epi8(-1, -1, -1, -1, 0, 1, 2, 3, -1, -1, -1, -1, 4, 5, 6, 7);
+        const __m128i low_packed = _mm_shuffle_epi8(packed, low_order);
+        const __m128i low = _mm_blend_epi16(low_packed, _mm_srli_epi16(low_packed, 4), 0xc0);
+        const __m128i high = _mm_shuffle_epi8(packed, high_order);
+        const __m128i low_mask = _mm_setr_epi32(0x3f3f3f3f, 0x0f0f0f0f, 0x3f3f3f3f, 0x0f0f0f0f);
+        const __m128i high_bits = _mm_and_si128(_mm_srli_epi16(high, 2), _mm_set1_epi8(0x30));
+        const __m128i bytes = _mm_ternarylogic_epi32(low, low_mask, high_bits, 0xea); // (low & low_mask) | high_bits
+        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(bytes);]=])
+    string(FIND "${avx2}" "${scalars}" scalars_pos)
+    string(FIND "${avx2}" "${stock}" stock_pos)
+    if(scalars_pos EQUAL -1 OR stock_pos EQUAL -1)
+        message(FATAL_ERROR "Review the Q4_K SIMD scale unpacking when updating llama.cpp.")
+    endif()
+    string(REPLACE "${scalars}"
+        "#if !defined(__AVX2__) || !defined(__AVX512VL__)\n${scalars}\n#endif" avx2 "${avx2}")
+    string(REPLACE "${stock}" "#if defined(__AVX512VL__)\n${vector}\n#else\n${stock}\n#endif" avx2 "${avx2}")
+    string(SUBSTRING "${code}" 0 ${kernel_start} before)
+    set(${variable} "${before}${avx2}${fallback}" PARENT_SCOPE)
+endfunction()
+
+function(mini_tune_x86_k_quants target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
     set(quant_dir "ggml-cpu/arch/x86")
@@ -204,6 +290,9 @@ function(mini_unroll_x86_k_quants target)
         string(SUBSTRING "${quant_code}" 0 ${loop_start} before_loop)
         string(SUBSTRING "${quant_code}" ${loop_start} -1 from_loop)
         set(quant_code "${before_loop}\n#if defined(__AVX512F__)\n#pragma GCC unroll 4\n#endif${from_loop}")
+        if(quant STREQUAL "q4")
+            mini_vectorize_q4_k_scales(quant_code ${kernel_start})
+        endif()
     endforeach()
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-x86-quants-lfm3.c")
