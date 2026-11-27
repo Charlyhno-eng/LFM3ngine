@@ -11,3 +11,5 @@
 - [Noyaux CPU et lecture sélective de la projection de sortie](optimization/lfm3-cpu-vnni-et-projection-2026-11-27.md) mesure les variantes VNNI, la conversion F16 native et le filtrage borné des logits.
 - [Lectures FFN, tailles de pages et contexte long](optimization/lfm3-cpu-ffn-et-trafic-memoire-2026-11-27.md) mesure des moyens de réduire le trafic de poids et du cache d’attention sur CPU.
 - [Cache d’attention sur contextes courts et longs](optimization/lfm3-cache-attention-fr-en-2026-11-27.md) compare le débit, le premier token et la mémoire en français et en anglais.
+- [Optimisations CPU inspirées d’OpenSet LLM](optimization/lfm3-openset-cpu-2026-11-27.md) mesure la prélecture des poids, les produits Q4_K par groupes de lignes et le partage du cache d’attention.
+- [Débit de génération avec les réglages par défaut](optimization/lfm3-debit-par-defaut-2026-11-27.md) mesure l’échantillonnage et plusieurs noyaux sur un récit, une explication et du code.

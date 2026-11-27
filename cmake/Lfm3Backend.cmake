@@ -251,9 +251,36 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
     mini_replace_attention_code(code "                                kv_is_f32_or_f16 &&"
                                      "                                kv_supports_tiling &&")
 
+    set(grouped_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
+    set(insert "#include \"vec.h\"\n")
+    mini_replace_attention_code(code "${insert}" "${insert}#include \"lfm3_q8_attention.h\"\n")
+
+    set(before [=[        if (ic_start < nek1) {
+            for (int64_t q_head = 0; q_head < neq2; q_head++) {
+                ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                    params, dst, q_head, q_head + 1, ic_start, ic_end,
+                    chunk_partials, partial_stride);
+            }]=])
+    set(after [=[        if (ic_start < nek1) {
+            bool grouped = false;
+#if MINI_Q8_GROUPED_ATTENTION
+            grouped = k->type == GGML_TYPE_Q8_0 &&
+                mini_q8_attention_group(dst, ic_start, ic_end, chunk_partials, partial_stride);
+#endif
+            if (!grouped) {
+                for (int64_t q_head = 0; q_head < neq2; q_head++) {
+                    ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                        params, dst, q_head, q_head + 1, ic_start, ic_end,
+                        chunk_partials, partial_stride);
+                }
+            }]=])
+    mini_replace_attention_code(code "${before}" "${after}")
+
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-ops-lfm3.cpp")
     file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${code}" @ONLY)
+    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
+        PROPERTIES INCLUDE_DIRECTORIES "${grouped_dir}")
     list(REMOVE_ITEM sources "${cpu_source}")
-    list(APPEND sources "${generated_source}")
+    list(APPEND sources "${generated_source}" "${grouped_dir}/lfm3_q8_attention.cpp")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()

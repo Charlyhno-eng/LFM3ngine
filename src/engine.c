@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "engine.h"
+#include "backend/lfm_chat_sampler.h"
 
 #include <ggml-cpu.h>
 #include <llama.h>
@@ -19,7 +20,7 @@
 
 enum {
     BATCH_SIZE = 64, FRAME_SIZE = 32, SYSTEM_SIZE = 96, MAX_AUTO_THREADS = 4,
-    TOP_K = 50, PENALTY_WINDOW = 64, THINK_LIMIT = 256,
+    THINK_LIMIT = 256,
     CHAT_SEQUENCE = 0, GENERATION_SEQUENCE = 1,
 };
 
@@ -278,19 +279,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     if (!engine->prompt || !engine->answer) {
         goto failed;
     }
-    struct llama_sampler_chain_params sampling = llama_sampler_chain_default_params();
-    sampling.no_perf = true;
-    engine->sampler = llama_sampler_chain_init(sampling);
-    if (options->greedy) {
-        llama_sampler_chain_add(engine->sampler, llama_sampler_init_greedy());
-    } else {
-        // LiquidAI's general chat defaults for LFM3.
-        const int vocab_size = llama_vocab_n_tokens(engine->vocab);
-        llama_sampler_chain_add(engine->sampler, llama_sampler_init_penalties(vocab_size, PENALTY_WINDOW, 1.1f, 0.0f, 0.0f));
-        llama_sampler_chain_add(engine->sampler, llama_sampler_init_top_k(TOP_K));
-        llama_sampler_chain_add(engine->sampler, llama_sampler_init_temp(0.1f));
-        llama_sampler_chain_add(engine->sampler, llama_sampler_init_dist(options->seed));
-    }
+    engine->sampler = mini_chat_sampler_init(engine->vocab, options->seed, options->greedy);
     return engine;
 
 failed:
@@ -622,7 +611,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
             thinking = false;
             continue;
         }
-        const llama_token token = llama_sampler_sample(engine->sampler, engine->context, logit_index);
+        const llama_token token = mini_chat_sampler_sample(engine->sampler, engine->context, logit_index);
 #ifdef MINI_SPECULATIVE_BENCH
         if (verification.index < verification.count) {
             if (token == verification.tokens[verification.index]) {
