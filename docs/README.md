@@ -18,3 +18,4 @@
 - [Parcours direct des projections CPU](optimization/lfm3-parcours-direct-cpu-2026-11-27.md) mesure l’intégration des produits Q4_K et Q6_K à la boucle de lecture des poids.
 - [Accumulation entière VNNI](optimization/lfm3-vnni-accumulation-2026-11-27.md) mesure les projections 512 bits, l’attention par tuiles et la fusion des convolutions courtes sur CPU.
 - [Débit au fil d’une réponse longue](optimization/lfm3-debit-reponses-longues-2026-11-27.md) mesure le débit par tranche et décrit le noyau d’attention F16 groupé.
+- [Débit au fil d’une conversation](optimization/lfm3-debit-conversation-2026-11-27.md) mesure l’effet de l’historique sur quatre tours.

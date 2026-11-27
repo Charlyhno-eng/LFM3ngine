@@ -12,6 +12,7 @@ constexpr int group_size = 4;
 constexpr int head_size = 128;
 constexpr int lanes = 16;
 constexpr int blocks = head_size / lanes;
+constexpr int tile_size = 16;
 constexpr ggml_fp16_t masked_cell = 0xfc00; // F16 negative infinity.
 
 inline __m512 load_f16(const ggml_fp16_t * row) {
@@ -29,6 +30,76 @@ inline float dot_f16(const __m512 * key, const __m512 * query) {
                                              _mm512_add_ps(sums[1], sums[3])));
 }
 
+struct ValueStep {
+    const ggml_fp16_t * row;
+    // Filled with scores before normalization replaces them with weights.
+    float weights[group_size];
+    float scales[group_size];
+    unsigned rescale;
+};
+
+void accumulate_values(const ValueStep * steps, int count, __m256i (&accumulators)[blocks][group_size]) {
+    // Work on two adjacent vectors of each head at a time. This keeps
+    // the accumulators in registers across positions and outside expf calls.
+    for (int b = 0; b < blocks; b += 2) {
+        __m256i lo[group_size], hi[group_size];
+        for (int h = 0; h < group_size; ++h) {
+            lo[h] = accumulators[b][h];
+            hi[h] = accumulators[b + 1][h];
+        }
+        for (int i = 0; i < count; ++i) {
+            const ValueStep & step = steps[i];
+            const __m512 value_lo = load_f16(step.row + b * lanes);
+            const __m512 value_hi = load_f16(step.row + (b + 1) * lanes);
+            if (step.rescale) {
+                for (int h = 0; h < group_size; ++h) {
+                    if (step.rescale & (1u << h)) {
+                        const __m512 scale = _mm512_set1_ps(step.scales[h]);
+                        lo[h] = _mm512_cvtps_ph(_mm512_mul_ps(_mm512_cvtph_ps(lo[h]), scale), 0);
+                        hi[h] = _mm512_cvtps_ph(_mm512_mul_ps(_mm512_cvtph_ps(hi[h]), scale), 0);
+                    }
+                }
+            }
+            for (int h = 0; h < group_size; ++h) {
+                const __m512 acc_lo = _mm512_cvtph_ps(lo[h]);
+                const __m512 acc_hi = _mm512_cvtph_ps(hi[h]);
+                const __m512 weight = _mm512_set1_ps(step.weights[h]);
+                lo[h] = _mm512_cvtps_ph(_mm512_fmadd_ps(value_lo, weight, acc_lo), 0);
+                hi[h] = _mm512_cvtps_ph(_mm512_fmadd_ps(value_hi, weight, acc_hi), 0);
+            }
+        }
+        for (int h = 0; h < group_size; ++h) {
+            accumulators[b][h] = lo[h];
+            accumulators[b + 1][h] = hi[h];
+        }
+    }
+}
+
+void normalize_scores(ValueStep * steps, int count, float * maxima, float * sums) {
+    for (int h = 0; h < group_size; ++h) {
+        float maximum = maxima[h];
+        float sum = sums[h];
+        for (int i = 0; i < count; ++i) {
+            ValueStep & step = steps[i];
+            const float score = step.weights[h];
+            float ms = 1.0f;
+            float vs = 1.0f;
+            if (score > maximum) {
+                ms = expf(maximum - score);
+                maximum = score;
+                step.scales[h] = ms;
+                step.rescale |= 1u << h;
+            } else {
+                vs = expf(score - maximum);
+            }
+            sum = sum * ms + vs;
+            step.weights[h] = vs;
+        }
+        maxima[h] = maximum;
+        sums[h] = sum;
+    }
+}
+
 void compute_chunk(const ggml_tensor * k, const ggml_tensor * v, int head,
                    const ggml_fp16_t * mask, int64_t start, int64_t end,
                    const __m512 (&queries)[group_size][blocks], float scale,
@@ -37,7 +108,9 @@ void compute_chunk(const ggml_tensor * k, const ggml_tensor * v, int head,
     const auto * values = static_cast<const char *>(v->data) + head * v->nb[2];
     float maxima[group_size] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     float sums[group_size] = {};
-    alignas(32) ggml_fp16_t accumulators[group_size][head_size] = {};
+    __m256i accumulators[blocks][group_size] = {};
+    ValueStep steps[tile_size];
+    int count = 0;
 
     for (int64_t i = start; i < end; ++i) {
         const ggml_fp16_t cell = mask ? mask[i] : 0;
@@ -52,7 +125,9 @@ void compute_chunk(const ggml_tensor * k, const ggml_tensor * v, int head,
             key[b] = load_f16(key_row + b * lanes);
         }
 
-        __m512 weights[group_size];
+        ValueStep & step = steps[count++];
+        step.row = reinterpret_cast<const ggml_fp16_t *>(values + i * v->nb[1]);
+        step.rescale = 0;
         for (int h = 0; h < group_size; ++h) {
             // ggml rounds the scaled dot separately from the mask addition.
 #if defined(__GNUC__)
@@ -63,31 +138,18 @@ void compute_chunk(const ggml_tensor * k, const ggml_tensor * v, int head,
             const float scaled = _mm_cvtss_f32(_mm_mul_round_ss(dot, _mm_set_ss(scale),
                 _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 #endif
-            const float score = scaled + bias;
-            float ms = 1.0f;
-            float vs = 1.0f;
-            if (score > maxima[h]) {
-                ms = expf(maxima[h] - score);
-                maxima[h] = score;
-                ggml_vec_scale_f16(head_size, accumulators[h], ms);
-            } else {
-                vs = expf(score - maxima[h]);
-            }
-            sums[h] = sums[h] * ms + vs;
-            weights[h] = _mm512_set1_ps(vs);
+            step.weights[h] = scaled + bias;
         }
 
-        // Share each conversion of V across the four heads. Round each
-        // accumulator back to F16 after every update, as ggml does.
-        const auto * value_row = reinterpret_cast<const ggml_fp16_t *>(values + i * v->nb[1]);
-        for (int b = 0; b < blocks; ++b) {
-            const __m512 value = load_f16(value_row + b * lanes);
-            for (int h = 0; h < group_size; ++h) {
-                ggml_fp16_t * acc = accumulators[h] + b * lanes;
-                const __m512 update = _mm512_fmadd_ps(value, weights[h], load_f16(acc));
-                _mm256_store_si256(reinterpret_cast<__m256i *>(acc), _mm512_cvtps_ph(update, 0));
-            }
+        if (count == tile_size) {
+            normalize_scores(steps, count, maxima, sums);
+            accumulate_values(steps, count, accumulators);
+            count = 0;
         }
+    }
+    if (count) {
+        normalize_scores(steps, count, maxima, sums);
+        accumulate_values(steps, count, accumulators);
     }
 
     for (int h = 0; h < group_size; ++h) {
@@ -95,7 +157,7 @@ void compute_chunk(const ggml_tensor * k, const ggml_tensor * v, int head,
         partial[0] = maxima[h];
         partial[1] = sums[h];
         for (int b = 0; b < blocks; ++b) {
-            _mm512_storeu_ps(partial + 2 + b * lanes, load_f16(accumulators[h] + b * lanes));
+            _mm512_storeu_ps(partial + 2 + b * lanes, _mm512_cvtph_ps(accumulators[b][h]));
         }
     }
 }
@@ -131,8 +193,7 @@ bool mini_f16_attention_group(const ggml_tensor * dst, int worker, int workers,
     const int64_t stride = workers * partial_size;
     // Assign a KV head to each worker so every worker sees the same mask.
     // Keep ggml's chunk boundaries and partials layout for the reduction.
-    for (int i = 0; i < workers; ++i) {
-        const int chunk = (worker + i) % workers;
+    for (int chunk = 0; chunk < workers; ++chunk) {
         const int64_t start = chunk * chunk_size;
         const int64_t end = std::min(start + chunk_size, k->ne[1]);
         float * out = partials + group_size * worker * stride + chunk * partial_size;

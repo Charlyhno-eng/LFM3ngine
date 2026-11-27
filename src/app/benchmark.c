@@ -17,7 +17,7 @@ static void usage(FILE *stream, const char *program)
             "  -n, --max-tokens N    Maximum response length (default: %d tokens)\n"
             "  -s, --seed N          Seed for reproducible runs\n"
             "  -g, --greedy          Select the most likely token for benchmarking\n"
-            "  -p, --prompt TEXT     Ask a question in the terminal\n"
+            "  -p, --prompt TEXT     Ask a question (repeat for consecutive turns)\n"
             "      --report-every N  Report decode throughput every N token intervals\n"
 #ifdef MINI_SPECULATIVE_BENCH
             "      --spec-width N    Verify up to N positions (2 to 4) per batch\n"
@@ -97,8 +97,13 @@ int main(int argc, char **argv)
         .skip_ffn = 0x222222, // Skip FFNs in layers 1, 5, 9, 13, 17 and 21.
 #endif
     };
-    const char *question = NULL;
-    DecodeReport report = { .last_token = 1 };
+    const char **questions = calloc((size_t)argc, sizeof(*questions));
+    if (!questions) {
+        fputs("Cannot allocate the benchmark prompt list.\n", stderr);
+        return 1;
+    }
+    int turn_count = 0;
+    int report_interval = 0;
     enum { REPORT_EVERY = 256, SPEC_WIDTH, SKIP_FFN };
 #ifdef MINI_SPECULATIVE_BENCH
     bool has_mask = false;
@@ -141,10 +146,10 @@ int main(int argc, char **argv)
             options.seed = (uint32_t)n;
             break;
         case 'g': options.greedy = true; break;
-        case 'p': question = optarg; break;
+        case 'p': questions[turn_count++] = optarg; break;
         case REPORT_EVERY:
             if (!parse_number(optarg, 1, 32768, &n)) goto invalid;
-            report.interval = (int)n;
+            report_interval = (int)n;
             break;
 #ifdef MINI_SPECULATIVE_BENCH
         case SPEC_WIDTH:
@@ -156,7 +161,7 @@ int main(int argc, char **argv)
             has_mask = true;
             break;
 #endif
-        case 'h': usage(stdout, argv[0]); return 0;
+        case 'h': usage(stdout, argv[0]); free(questions); return 0;
         default: goto invalid;
         }
     }
@@ -168,7 +173,7 @@ int main(int argc, char **argv)
         goto invalid;
     }
 #endif
-    if (!question) {
+    if (!turn_count) {
         fputs("Pass a benchmark question with --prompt.\n", stderr);
         goto invalid;
     }
@@ -185,29 +190,43 @@ int main(int argc, char **argv)
     MiniEngine *engine = mini_open(&options, &cancel, &error);
     if (!engine) {
         fprintf(stderr, "%s (%s)\n", error, options.model_path);
+        free(questions);
         return 1;
     }
-    const MiniResult result = mini_generate(engine, question, &cancel,
-                                           report.interval ? report_output : mini_print_output, &report);
-    mini_close(engine);
-    mini_report_stats(result.stats);
+    int status = 0;
+    for (int turn = 0; turn < turn_count; ++turn) {
+        if (turn_count > 1) {
+            fprintf(stderr, "Turn %d/%d\n", turn + 1, turn_count);
+        }
+        DecodeReport report = { .interval = report_interval, .last_token = 1 };
+        const MiniResult result = mini_generate(engine, questions[turn], &cancel,
+                                               report.interval ? report_output : mini_print_output, &report);
+        mini_report_stats(result.stats);
 #ifdef MINI_SPECULATIVE_BENCH
-    if (options.speculative_width) {
-        fprintf(stderr,
-                "Speculation: %d/%d drafts accepted across %d batches"
-                " | draft %.3f s | verify %.3f s\n",
-                result.stats.drafts_accepted, result.stats.drafts_proposed,
-                result.stats.verification_batches, result.stats.draft_seconds,
-                result.stats.verification_seconds);
-    }
+        if (options.speculative_width) {
+            fprintf(stderr,
+                    "Speculation: %d/%d drafts accepted across %d batches"
+                    " | draft %.3f s | verify %.3f s\n",
+                    result.stats.drafts_accepted, result.stats.drafts_proposed,
+                    result.stats.verification_batches, result.stats.draft_seconds,
+                    result.stats.verification_seconds);
+        }
 #endif
-    if (result.error) {
-        fprintf(stderr, "%s\n", result.error);
-        return 1;
+        if (result.context_reset && turn > 0) {
+            fputs("Conversation context reset.\n", stderr);
+        }
+        if (result.error) {
+            fprintf(stderr, "%s\n", result.error);
+            status = 1;
+            break;
+        }
     }
-    return 0;
+    mini_close(engine);
+    free(questions);
+    return status;
 
 invalid:
+    free(questions);
     usage(stderr, argv[0]);
     return 2;
 }
