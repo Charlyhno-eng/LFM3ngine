@@ -146,10 +146,26 @@ function(mini_tune_llama_cpu target)
     set(prefetch_rows [=[#if defined(__AVX512F__)
     if (!params->use_ref && num_rows_per_vec_dot == 1 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
             (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K)) {
+        if (ir0_start >= ir0_end) {
+            return;
+        }
         const char * weights = src0->data;
         float * out = dst->data;
-        const int64_t lookahead = 2;
+        const int64_t lookahead = MINI_K_PREFETCH_LOOKAHEAD;
         const int64_t prefetch_end = MIN(ir0_end, ne01 - lookahead);
+#if MINI_X86_K_ROWS
+        if (ggml_is_contiguous(src0)) {
+            const int64_t rows = ir0_end - ir0_start;
+            const int64_t prefetch_rows = MAX(0, prefetch_end - ir0_start);
+            const char * first = weights + ir0_start * nb01;
+            if (type == GGML_TYPE_Q4_K) {
+                mini_q4_k_rows(ne00, out + ir0_start, first, wdata, nb01, rows, prefetch_rows);
+            } else {
+                mini_q6_k_rows(ne00, out + ir0_start, first, wdata, nb01, rows, prefetch_rows);
+            }
+            return;
+        }
+#endif
         const uintptr_t page_mask = ~(uintptr_t) (4096 - 1);
         uintptr_t next = (uintptr_t) weights + (ir0_start + lookahead) * nb01;
         uintptr_t prev_page = (next - nb01) & page_mask;
@@ -204,7 +220,10 @@ function(mini_tune_llama_cpu target)
         "if ((nr1 == 1 && nth <= 4) || nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {"
         cpu_code "${cpu_code}")
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-lfm3.c")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${cpu_code}" @ONLY)
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT
+        "#include \"lfm3_matvec.h\"\n${cpu_code}" @ONLY)
+    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
+        PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
     list(REMOVE_ITEM sources "${cpu_source}")
     list(APPEND sources "${generated_source}")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
@@ -263,6 +282,88 @@ function(mini_vectorize_q4_k_scales variable kernel_start)
     set(${variable} "${before}${avx2}${fallback}" PARENT_SCOPE)
 endfunction()
 
+# Build a row loop around the same SIMD math as ggml's per-row entry point.
+function(mini_inline_x86_k_rows variable quant kernel_start)
+    set(code "${${variable}}")
+    string(SUBSTRING "${code}" ${kernel_start} -1 kernel)
+    set(count "    const int nb = n / QK_K;")
+    set(avx2 "#if defined __AVX2__\n")
+    string(FIND "${kernel}" "${count}" count_start)
+    string(FIND "${kernel}" "${avx2}" avx2_start)
+    string(FIND "${kernel}" "\n#elif defined __AVX__" avx2_end)
+    if(count_start EQUAL -1 OR avx2_start LESS_EQUAL count_start OR avx2_end LESS_EQUAL avx2_start)
+        message(FATAL_ERROR "Review the ${quant}_K row kernel when updating llama.cpp.")
+    endif()
+    math(EXPR setup_length "${avx2_start} - ${count_start}")
+    string(LENGTH "${avx2}" avx2_length)
+    math(EXPR body_start "${avx2_start} + ${avx2_length}")
+    math(EXPR body_length "${avx2_end} - ${body_start}")
+    string(SUBSTRING "${kernel}" ${count_start} ${setup_length} setup)
+    string(SUBSTRING "${kernel}" ${body_start} ${body_length} body)
+    string(FIND "${body}" "    *s = " result)
+    if(result EQUAL -1)
+        message(FATAL_ERROR "Review the ${quant}_K row reduction when updating llama.cpp.")
+    endif()
+    string(REPLACE "    *s = " "    return " body "${body}")
+
+    # Only substitute the integer products. The bias and floating-point
+    # operations keep the upstream order, including the horizontal reduction.
+    if(quant STREQUAL "q4")
+        set(masks "    const __m256i m4 = _mm256_set1_epi8(0xF);")
+        set(first "        const __m128i sc128")
+        set(last "        __m256 vd =")
+        set(products "        const __m256i sumi = mini_q4_k_scaled_products(q4, q8, _mm256_castsi256_si128(mins_and_scales));")
+    else()
+        set(masks [=[    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i m15 = _mm256_set1_epi8(15);]=])
+        set(first "        __m256i sumi =")
+        set(last "        sumi = _mm256_sub_epi32")
+        set(products "        __m256i sumi = mini_q6_k_scaled_products(q4, qh, q8, scales);")
+    endif()
+    string(FIND "${body}" "${masks}" masks_start)
+    string(FIND "${body}" "${first}" products_start)
+    string(FIND "${body}" "${last}" products_end)
+    if(masks_start EQUAL -1 OR products_start LESS_EQUAL masks_start OR products_end LESS_EQUAL products_start)
+        message(FATAL_ERROR "Review the ${quant}_K VNNI integration when updating llama.cpp.")
+    endif()
+    string(SUBSTRING "${body}" 0 ${products_start} before_products)
+    math(EXPR products_length "${products_end} - ${products_start}")
+    string(SUBSTRING "${body}" ${products_start} ${products_length} stock_products)
+    string(SUBSTRING "${body}" ${products_end} -1 after_products)
+    string(REPLACE "${masks}" "#if !MINI_X86_K_VNNI\n${masks}\n#endif" before_products "${before_products}")
+    set(body "${before_products}#if MINI_X86_K_VNNI\n${products}\n#else\n${stock_products}#endif\n${after_products}")
+
+    set(rows [=[
+#if MINI_X86_K_ROWS
+static inline __attribute__((always_inline)) float mini_@quant@_k_dot(
+        int n, const block_@quant@_K * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
+@setup@@body@
+}
+
+void mini_@quant@_k_rows(int n, float * out, const char * weights, const void * activation,
+                         size_t stride, int64_t rows, int64_t prefetch_rows) {
+    const uintptr_t page_mask = ~(uintptr_t) (4096 - 1);
+    uintptr_t next = (uintptr_t) weights + MINI_K_PREFETCH_LOOKAHEAD * stride;
+    uintptr_t prev_page = (next - stride) & page_mask;
+    int64_t row = 0;
+    for (; row < prefetch_rows; ++row, weights += stride, next += stride) {
+        const uintptr_t page = next & page_mask;
+        if (page != prev_page) {
+            _mm_prefetch((const char *) page, _MM_HINT_NTA);
+            prev_page = page;
+        }
+        out[row] = mini_@quant@_k_dot(n, (const block_@quant@_K *) weights, activation);
+    }
+    for (; row < rows; ++row, weights += stride) {
+        out[row] = mini_@quant@_k_dot(n, (const block_@quant@_K *) weights, activation);
+    }
+}
+#endif
+]=])
+    string(CONFIGURE "${rows}" rows @ONLY)
+    set(${variable} "${code}\n${rows}" PARENT_SCOPE)
+endfunction()
+
 function(mini_tune_x86_k_quants target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
@@ -293,12 +394,16 @@ function(mini_tune_x86_k_quants target)
         if(quant STREQUAL "q4")
             mini_vectorize_q4_k_scales(quant_code ${kernel_start})
         endif()
+        mini_inline_x86_k_rows(quant_code ${quant} ${kernel_start})
     endforeach()
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-x86-quants-lfm3.c")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${quant_code}" @ONLY)
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT
+        "#include \"lfm3_matvec.h\"\n#include \"lfm3_matvec_vnni.h\"\n${quant_code}" @ONLY)
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
-        PROPERTIES INCLUDE_DIRECTORIES "${source_dir}/${quant_dir}")
+        PROPERTIES INCLUDE_DIRECTORIES "${source_dir}/${quant_dir};${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
+    set_source_files_properties("${generated_source}" "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-lfm3.c"
+        TARGET_DIRECTORY ${target} PROPERTIES COMPILE_DEFINITIONS MINI_GCC_K_QUANTS)
     list(REMOVE_ITEM sources "${quant_source}")
     list(APPEND sources "${generated_source}")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")

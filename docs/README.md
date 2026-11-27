@@ -15,3 +15,5 @@
 - [Débit de génération avec les réglages par défaut](optimization/lfm3-debit-par-defaut-2026-11-27.md) mesure l’échantillonnage et plusieurs noyaux sur un récit, une explication et du code.
 - [Répartition des projections CPU](optimization/lfm3-projections-cpu-2026-11-27.md) mesure le partage du travail entre threads et le déroulage Q4_K/Q6_K sur des réponses naturelles.
 - [Prélecture et décompactage des poids sur CPU](optimization/lfm3-prefetch-cpu-2026-11-27.md) mesure la prélecture des pages du GGUF et le décompactage SIMD des échelles Q4_K.
+- [Parcours direct des projections CPU](optimization/lfm3-parcours-direct-cpu-2026-11-27.md) mesure l’intégration des produits Q4_K et Q6_K à la boucle de lecture des poids.
+- [Accumulation entière VNNI](optimization/lfm3-vnni-accumulation-2026-11-27.md) mesure les projections 512 bits, l’attention par tuiles et la fusion des convolutions courtes sur CPU.
