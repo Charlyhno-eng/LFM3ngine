@@ -43,6 +43,51 @@ function(mini_restrict_llama_to_lfm target)
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
+function(mini_enable_lfm3_draft target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(model_source "${source_dir}/models/lfm3.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${model_source}")
+    file(READ "${model_source}" model_code)
+    set(ffn_start "        auto * ffn_norm_out =")
+    set(ffn_end "\n        cur = build_cvec(cur, il);")
+    string(FIND "${model_code}" "${ffn_start}" start)
+    string(FIND "${model_code}" "${ffn_end}" end)
+    if(NOT model_source IN_LIST sources OR start EQUAL -1 OR end LESS_EQUAL start)
+        message(FATAL_ERROR "Review the experimental LFM3 drafter when updating llama.cpp.")
+    endif()
+
+    string(SUBSTRING "${model_code}" 0 ${start} before_ffn)
+    math(EXPR ffn_length "${end} - ${start}")
+    string(SUBSTRING "${model_code}" ${start} ${ffn_length} ffn)
+    string(SUBSTRING "${model_code}" ${end} -1 after_ffn)
+    string(REGEX REPLACE "(^|\n)        " "\\1            " ffn "${ffn}")
+    set(condition [=[        // Negative offsets select the draft graph for this experiment.
+        const int32_t offset = cparams.nextn_layer_offset;
+        const uint32_t skip_ffn = offset < 0 ? 0u - (uint32_t) offset : 0u;
+        if (il >= 24 || (skip_ffn & (1u << il)) == 0) {
+]=])
+    set(setter [=[
+extern "C" {
+void mini_lfm3_set_draft_mask(llama_context * ctx, uint32_t mask);
+
+void mini_lfm3_set_draft_mask(llama_context * ctx, uint32_t mask) {
+    // LFM3 has no NextN layers. The existing offset already participates in
+    // graph reuse checks, so the full and draft graphs never share a cache key.
+    llama_set_nextn_layer_offset(ctx, -(int32_t) mask);
+}
+}
+]=])
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-lfm3-draft.cpp")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT
+        "#include \"llama-ext.h\"\n${before_ffn}${condition}${ffn}        }\n${after_ffn}${setter}" @ONLY)
+    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON INCLUDE_DIRECTORIES "${source_dir}/models")
+    list(REMOVE_ITEM sources "${model_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
 function(mini_allocate_cpu_buffers_on_demand target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
@@ -101,6 +146,113 @@ function(mini_tune_llama_cpu target)
         cpu_code "${cpu_code}")
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-lfm3.c")
     file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${cpu_code}" @ONLY)
+    list(REMOVE_ITEM sources "${cpu_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
+function(mini_replace_attention_code variable before after)
+    string(FIND "${${variable}}" "${before}" position)
+    if(position EQUAL -1)
+        message(FATAL_ERROR "Review the LFM3 Q8 attention kernel when updating llama.cpp.")
+    endif()
+    string(REPLACE "${before}" "${after}" code "${${variable}}")
+    set(${variable} "${code}" PARENT_SCOPE)
+endfunction()
+
+function(mini_tune_llama_attention target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(cpu_source "ggml-cpu/ops.cpp")
+    if(NOT cpu_source IN_LIST sources)
+        message(FATAL_ERROR "Review the ggml CPU source list when updating llama.cpp.")
+    endif()
+
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${cpu_source}")
+    file(READ "${source_dir}/${cpu_source}" code)
+
+    set(kernel [=[
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+#define MINI_Q8_ATTENTION_KERNEL 1
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
+
+static inline void mini_q8_accumulate_v(float * acc, const block_q8_0 * row, float weight) {
+    const __m512 w = _mm512_set1_ps(weight);
+    for (int block = 0; block < 4; ++block) {
+        const __m512 scale = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(row[block].d));
+        for (int lane = 0; lane < QK8_0; lane += 16) {
+            const __m128i values = _mm_loadu_si128((const __m128i *) (row[block].qs + lane));
+            const __m512 widened = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(values));
+            const __m512 v = _mm512_mul_ps(widened, scale);
+            float * out = acc + block * QK8_0 + lane;
+            _mm512_storeu_ps(out, _mm512_fmadd_ps(v, w, _mm512_loadu_ps(out)));
+        }
+    }
+}
+#else
+#define MINI_Q8_ATTENTION_KERNEL 0
+#endif
+
+extern "C" bool mini_cpu_supports_q8_attention(void);
+
+extern "C" bool mini_cpu_supports_q8_attention(void) {
+    return MINI_Q8_ATTENTION_KERNEL != 0;
+}
+
+]=])
+    set(insert "// ggml_compute_forward_dup\n")
+    mini_replace_attention_code(code "${insert}" "${kernel}${insert}")
+
+    set(before [=[                if (v_to_float) {
+                    v_to_float(v_data, V32, DV);]=])
+    set(after [=[#if MINI_Q8_ATTENTION_KERNEL
+                if (!params->use_ref && v->type == GGML_TYPE_Q8_0 && DV == 128) {
+                    mini_q8_accumulate_v(VKQ32, (const block_q8_0 *) v_data, vs);
+                } else
+#endif
+                if (v_to_float) {
+                    v_to_float(v_data, V32, DV);]=])
+    mini_replace_attention_code(code "${before}" "${after}")
+
+    set(before "    const ggml_type kv_type = k->type;\n")
+    set(after [=[    const ggml_type kv_type = k->type;
+    const ggml_to_float_t expand_q8 =
+        kv_type == GGML_TYPE_Q8_0 ? ggml_get_type_traits(kv_type)->to_float : nullptr;
+    float expanded_k[128];
+]=])
+    mini_replace_attention_code(code "${before}" "${after}")
+
+    set(before [=[                } else {
+                    const float * k_f32_src = (const float *)k_data;]=])
+    set(after [=[                } else if (expand_q8) {
+                    expand_q8(k_data, expanded_k, DK);
+                    for (int64_t dk = 0; dk < DK; ++dk) {
+                        K_f32[dk * KV_TILE_SZ + tk] = expanded_k[dk];
+                    }
+                } else {
+                    const float * k_f32_src = (const float *)k_data;]=])
+    mini_replace_attention_code(code "${before}" "${after}")
+
+    set(before [=[                } else {
+                    memcpy(V32 + tk * DV, v_data, DV * sizeof(float));]=])
+    set(after [=[                } else if (expand_q8) {
+                    expand_q8(v_data, V32 + tk * DV, DV);
+                } else {
+                    memcpy(V32 + tk * DV, v_data, DV * sizeof(float));]=])
+    mini_replace_attention_code(code "${before}" "${after}")
+
+    set(before [=[    const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16]=])
+    set(after [=[    const bool kv_supports_tiling = k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16 ||
+        (MINI_Q8_ATTENTION_KERNEL && k->type == GGML_TYPE_Q8_0 && DK == 128 && DV == 128);
+    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_supports_tiling]=])
+    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_attention_code(code "                                kv_is_f32_or_f16 &&"
+                                     "                                kv_supports_tiling &&")
+
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-ops-lfm3.cpp")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${code}" @ONLY)
     list(REMOVE_ITEM sources "${cpu_source}")
     list(APPEND sources "${generated_source}")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")

@@ -4,4 +4,10 @@
 - [Architecture](architecture.md) maps the source directories, build targets and conversation state.
 - [LFM3 decode benchmarks](optimization/lfm3-q4-k-m-decode.md) records the CPU and GPU comparisons.
 - [LFM3 memory allocation and CPU placement](optimization/lfm3-cpu-memory.md) records resident memory and decode measurements for demand-paged CPU buffers.
+- [LFM3 time to first token](optimization/lfm3-ttft.md) records the effects of batching the prompt and reusing decoded reply tokens.
 - [Étude CPU et Kinetic](optimization/etude-cpu-kinetic-2026-11-26.md) compare des réponses naturelles, la mémoire et des pistes d'architecture.
+- [Référence CPU et pistes d’architecture](optimization/reference-cpu-2026-11-27.md) mesure le débit sur trois réponses naturelles et chiffre le coût de la vérification par blocs.
+- [Décodage spéculatif de LFM3 sur CPU](optimization/lfm3-speculation-cpu.md) mesure le coût du brouillon, de la vérification et des rejets.
+- [Noyaux CPU et lecture sélective de la projection de sortie](optimization/lfm3-cpu-vnni-et-projection-2026-11-27.md) mesure les variantes VNNI, la conversion F16 native et le filtrage borné des logits.
+- [Lectures FFN, tailles de pages et contexte long](optimization/lfm3-cpu-ffn-et-trafic-memoire-2026-11-27.md) mesure des moyens de réduire le trafic de poids et du cache d’attention sur CPU.
+- [Cache d’attention sur contextes courts et longs](optimization/lfm3-cache-attention-fr-en-2026-11-27.md) compare le débit, le premier token et la mémoire en français et en anglais.

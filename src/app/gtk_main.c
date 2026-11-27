@@ -59,7 +59,7 @@ int main(int argc, char **argv)
     }
 
     const MiniOptions options = {
-        .context = DEFAULT_CONTEXT,
+        .context = mini_default_context(),
         .max_tokens = DEFAULT_MAX_TOKENS,
         .seed = UINT32_MAX,
     };

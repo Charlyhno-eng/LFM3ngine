@@ -11,7 +11,7 @@
 | `src/app/benchmark.c` | Parse benchmark flags and run a single prompt. |
 | `src/app/options.h`, `src/app/terminal_io.*` | Shared chat defaults, terminal streaming and metrics formatting. |
 | `src/engine.c`, `src/engine.h` | Load the LFM model, assemble its ChatML prompt, own the conversation state, and stream final answer tokens through a callback. |
-| `cmake/Lfm3Backend.cmake` | Select the LFM model implementations from the pinned llama.cpp release and tune single-token CPU scheduling. |
+| `cmake/Lfm3Backend.cmake` | Select LFM model implementations from the pinned llama.cpp release and tune CPU scheduling and Q8 attention. |
 | `cmake/X11Musl.cmake` | Build the optional musl launcher. |
 | `tools/bench_decode.py` | Alternate benchmark executables and compare their metrics and outputs. |
 
@@ -38,11 +38,13 @@ and posts output to the main loop, which accumulates and renders the active
 reply as Markdown. The atomic cancellation flag lets the interface request
 a stop during generation.
 
-The engine decodes each question into the conversation sequence, then shares
-that prefix with a temporary sequence for generation. Only the answer tokens
-are saved for the next turn. When the next turn fits, the engine appends the
-previous answer and reuses the committed attention and convolution state.
-LFM3 uses an empty reasoning block before the visible answer. When the turn
-needs more room or the caller requests a reset, the engine clears the context.
+The engine decodes each question into the conversation sequence, including
+LFM3's empty reasoning block, then shares that prefix with a temporary
+sequence for generation. When the reply contains only visible tokens, the
+engine keeps its decoded attention and convolution state for the next turn.
+If the reply contains hidden reasoning, the engine keeps the state from
+before generation and replays the visible tokens with the next question.
+When the turn needs more room or the caller requests a reset, the engine
+clears the context.
 
 Build directories and local GGUF models are ignored by Git.

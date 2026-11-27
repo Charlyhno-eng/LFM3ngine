@@ -57,7 +57,16 @@ cmake --build build-x11-musl --target mini-inference --parallel 4
 LFM3 uses its direct-answer chat template. The transcript displays the answer
 as it streams. If the model opens a reasoning block, the app hides it and
 counts its sampled tokens toward the 1,024-token reply limit and generation
-metrics. The conversation uses a 4,096-token context.
+metrics. The conversation uses a 4,096-token context by default.
+
+Set `MINI_CONTEXT` to an integer between 128 and 32,768 to change the
+conversation budget at launch. For example, launch the GTK build with
+`MINI_CONTEXT=8192 ./build-gtk-verified/mini-inference`. The terminal
+build reads the same setting. With LFM3 1.7B Q4_K_M, an AVX-512F,
+AVX-512BW and F16C CPU build, and four inference threads, budgets of
+8,192 tokens and above select the Q8_0 attention cache for the whole
+conversation. Short requests in that mode also use Q8_0. The
+4,096-token default uses F16. [CPU benchmark results](optimization/lfm3-cache-attention-fr-en-2026-11-27.md)
 
 ## Terminal build
 

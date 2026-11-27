@@ -17,12 +17,23 @@ typedef struct {
     int max_tokens;
     uint32_t seed;
     bool greedy;
+#ifdef MINI_SPECULATIVE_BENCH
+    int speculative_width;
+    uint32_t skip_ffn;
+#endif
 } MiniOptions;
 
 typedef struct {
     int tokens;
     double tokens_per_second;
     double first_seconds;
+#ifdef MINI_SPECULATIVE_BENCH
+    int drafts_proposed;
+    int drafts_accepted;
+    int verification_batches;
+    double draft_seconds;
+    double verification_seconds;
+#endif
 } MiniStats;
 
 typedef enum {

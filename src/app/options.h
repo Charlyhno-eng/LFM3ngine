@@ -4,7 +4,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { DEFAULT_CONTEXT = 4096, DEFAULT_MAX_TOKENS = 1024 };
+enum { MIN_CONTEXT = 128, DEFAULT_CONTEXT = 4096, MAX_CONTEXT = 32768, DEFAULT_MAX_TOKENS = 1024 };
+
+static inline int mini_default_context(void)
+{
+    const char *setting = getenv("MINI_CONTEXT");
+    if (setting && *setting >= '0' && *setting <= '9') {
+        char *end;
+        const long context = strtol(setting, &end, 10);
+        if (*end == '\0' && context >= MIN_CONTEXT && context <= MAX_CONTEXT) {
+            return (int)context;
+        }
+    }
+    return DEFAULT_CONTEXT;
+}
 
 static inline const char *mini_default_model(void)
 {
