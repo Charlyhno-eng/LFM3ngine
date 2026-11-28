@@ -46,16 +46,13 @@ loaded GTK and the engine module when the model was opened.
 
 ## Reproduction
 
-Save the reference benchmark executable before rebuilding. The default
-prompt is the Mars story. For the French explanation use `--seed 2026` and
-`--prompt "Explique en cinq paragraphes détaillés comment le cache de pages du noyau Linux accélère la lecture de fichiers, puis illustre le comportement sous pression mémoire."`.
+Save the reference benchmark executable before rebuilding. For the greedy
+run, use the Mars story prompt. For the French explanation use `--seed 2026` and
+the original French prompt available with `git show ed934b3:docs/optimization/lfm3-ttft.md`.
 
-```sh
-cmake --build build-cli-verified --target mini-inference-bench --parallel 4
-python tools/bench_decode.py build-cli-verified/mini-inference-bench \
-  --reference "$reference" --model "$model" --context 4096 \
-  --runs 3 --tokens 72 --allow-output-differences
-```
+Run both benchmark executables three times with `--model "$model"`,
+`--context 4096` and `--max-tokens 72`, alternating their order.
+[Benchmark usage](../linux.md#benchmark)
 
 The follow-up measurement used `mini_generate` twice on one engine opened
 with `context = 4096`, `max_tokens = 72` and `greedy = true`. The prompts were

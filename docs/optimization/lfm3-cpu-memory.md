@@ -77,12 +77,9 @@ before the next question.
 Save the previous benchmark executable and compare it with the updated build.
 The comparison verifies that the generated text and token count agree.
 
-```sh
-cmake --build build-cli-verified --target mini-inference-bench --parallel 4
-python tools/bench_decode.py build-cli-verified/mini-inference-bench \
-  --reference "$reference" --model "$model" --context 4096 \
-  --runs 3 --tokens 112
-```
+Run both benchmark executables three times with `--model "$model"`,
+`--context 4096` and `--max-tokens 112`, alternating their order.
+[Benchmark usage](../linux.md#benchmark)
 
 The other workloads use the French and Python prompts from the earlier
 benchmark notes. [Decode benchmark notes](lfm3-q4-k-m-decode.md)

@@ -9,11 +9,13 @@
 | `src/app/benchmark.c` | Parse benchmark flags and run one or more prompts. |
 | `src/app/options.h`, `src/app/terminal_io.*` | Share chat defaults, plain streams, and resource sampling. |
 | `src/engine.c`, `src/engine.h` | Load the LFM model, assemble its ChatML prompt, own the conversation state, and stream final answer tokens through a callback. |
-| `cmake/Lfm3Backend.cmake` | Select LFM model implementations from the pinned llama.cpp release and tune CPU scheduling and Q8 attention. |
-| `tools/bench_decode.py` | Alternate benchmark executables and compare their metrics and outputs. |
+| `src/backend/` | Implement chat sampling and optimized CPU kernels in C. |
+| `cmake/Lfm3Backend.cmake` | Select LFM model implementations from the pinned llama.cpp release and patch its CPU, model and tokenizer sources at configure time. |
 
 The terminal chat loads the adjacent engine module when it opens a model.
 The module and benchmark use the same C11 `mini-engine` target.
+All application and backend source files under `src/` are C. Building
+llama.cpp and the generated adaptations of its sources requires C++.
 The interactive terminal starts its worker on demand.
 The worker owns the engine and serializes loading, generation, reset, and
 shutdown. It closes the current model before opening another. The terminal

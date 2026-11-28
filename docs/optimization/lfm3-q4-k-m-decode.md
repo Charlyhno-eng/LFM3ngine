@@ -33,17 +33,18 @@ versus 0.86, 0.93 and 0.86 s previously. Maximum active polling added
 CPU work between graph evaluations and produced mixed throughput within
 the run-to-run variation. Keep sleep-based waiting and four workers.
 
-To reproduce the current comparison, save the earlier executable as
-`reference` and use the command below. For the French run, use
-`--seed 2026 --prompt "Explique en cinq paragraphes détaillés comment le cache de pages du noyau Linux accélère la lecture de fichiers, puis illustre le comportement sous pression mémoire."`
+To reproduce the comparison, save the earlier executable. Use `--greedy`
+for the story and code. The story prompt was “Write a detailed science
+fiction story about an explorer visiting Mars. Develop the characters,
+explore the landscape, and include dialogue. Write at least 1000 words.”
+For the French run, use
+`--seed 2026` with the original French prompt available with `git show ed934b3:docs/optimization/lfm3-q4-k-m-decode.md`.
 For the code run, use
 `--prompt "Write a Python implementation of an LRU cache using a hash map and an explicit doubly linked list. Explain the invariants and provide a usage example."`
 
-```sh
-python tools/bench_decode.py build-gtk-verified/mini-inference-bench \
-  --reference "$reference" --model "$model" --context 4096 \
-  --runs 3 --tokens 112 --allow-output-differences
-```
+Run both benchmark executables three times with `--model "$model"`,
+`--context 4096` and `--max-tokens 112`, alternating their order.
+[Benchmark usage](../linux.md#benchmark)
 
 The short screening runs below measured 64 or 96 generated tokens. The
 reference generally reached 12.9–13.5 tok/s. These measurements are
@@ -87,15 +88,12 @@ reproducible within each build. The greedy story produced identical text
 and token counts. This comparison predates the removal of prompt lookup.
 
 To repeat the Mars comparison, preserve the original benchmark binary and
-pass its path as `reference`. For the French run specify that prompt with
+use `--greedy`. For the French run specify that prompt with
 `--prompt` and add `--seed 2026`.
 
-```sh
-cmake --build build-gtk-verified --target mini-inference-bench --parallel 4
-python tools/bench_decode.py build-gtk-verified/mini-inference-bench \
-  --reference "$reference" --model "$model" --context 4096 \
-  --runs 3 --tokens 128 --allow-output-differences
-```
+Run both benchmark executables three times with `--model "$model"`,
+`--context 4096` and `--max-tokens 128`, alternating their order.
+[Benchmark usage](../linux.md#benchmark)
 
 ## Changes kept
 

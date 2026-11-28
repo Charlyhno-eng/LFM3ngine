@@ -10,6 +10,6 @@ typedef struct {
     MiniResult (*generate)(MiniEngine *, const char *, atomic_bool *, MiniOutput, void *);
 } MiniEngineApi;
 
-extern const MiniEngineApi mini_engine_api_v1;
+extern const MiniEngineApi mini_engine_api_v2;
 
 #endif

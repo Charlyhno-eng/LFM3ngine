@@ -17,6 +17,7 @@ typedef struct {
     int max_tokens;
     uint32_t seed;
     bool greedy;
+    bool quiet_backend;
 #ifdef MINI_SPECULATIVE_BENCH
     int speculative_width;
     uint32_t skip_ffn;

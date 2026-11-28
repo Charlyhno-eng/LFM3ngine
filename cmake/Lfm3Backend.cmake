@@ -640,7 +640,7 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES INCLUDE_DIRECTORIES "${grouped_dir}")
     list(REMOVE_ITEM sources "${cpu_source}")
-    list(APPEND sources "${generated_source}" "${grouped_dir}/lfm3_q8_attention.cpp"
-        "${grouped_dir}/lfm3_f16_attention.cpp")
+    list(APPEND sources "${generated_source}" "${grouped_dir}/lfm3_q8_attention.c"
+        "${grouped_dir}/lfm3_f16_attention.c")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()

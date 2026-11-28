@@ -19,7 +19,7 @@ enum {
     TURN_LIMIT = 32,
     TRANSCRIPT_BYTES = 65536,
     MAX_PAD_ROWS = 4096,
-    HEADER_ROWS = 2,
+    HEADER_ROWS = 3,
     FOOTER_ROWS = 2,
     STREAM_REFRESH_MS = 125,
 };
@@ -209,6 +209,7 @@ static void clear_transcript(Chat *chat)
         free_turn(&chat->turns[i]);
     }
     chat->turn_count = 0;
+    chat->transcript_rows = 0;
     chat->scroll = 0;
     chat->rebuild = true;
     if (chat->pad) {
@@ -298,10 +299,6 @@ static bool receive(Chat *chat)
     chat->job = NO_JOB;
     if (finished == OPEN_MODEL) {
         chat->ready = !result.error;
-        // Backend diagnostics are written to stderr during a failed load.
-        if (result.error) {
-            clearok(stdscr, TRUE);
-        }
     }
     chat->notice = result.error ? result.error : "Ready";
     if (!result.error) {
@@ -583,21 +580,23 @@ static void render_chat(Chat *chat)
         snprintf(metrics, sizeof(metrics), "RAM %.1f MiB | CPU %.0f%%", chat->resources.rss_mib, chat->cpu_percent);
     }
     mvaddnstr(1, 0, metrics, columns - 1);
+    mvhline(HEADER_ROWS - 1, 0, ACS_HLINE, columns);
 
     const int height = rows - HEADER_ROWS - FOOTER_ROWS;
     if (chat->help) {
         for (int i = 0; i < height && i < (int)(sizeof(help_text) / sizeof(help_text[0])); ++i) {
             mvaddnstr(HEADER_ROWS + i, 0, help_text[i], columns - 1);
         }
-    } else if (!chat->turn_count && !chat->ready && chat->job == NO_JOB) {
-        const char *hint = chat->worker.options.model_path ?
-            "Ask a question to load the default model, or use /model <path>." :
-            "Use /model <path> to open a local GGUF model.";
-        mvaddnstr(HEADER_ROWS, 0, hint, columns - 1);
     } else {
         paint_transcript(chat, columns, height);
     }
-    mvaddnstr(rows - 2, 0, "/help   /new   /model   /stop   Ctrl+C Exit", columns - 1);
+    const char *shortcuts = "/help   /new   /model   /stop   Ctrl+C Exit";
+    if (!chat->ready && chat->job == NO_JOB) {
+        shortcuts = chat->worker.options.model_path ?
+            "Ask a question or use /model to begin.   /help" :
+            "Use /model <path> to begin.   /help";
+    }
+    mvaddnstr(rows - 2, 0, shortcuts, columns - 1);
     paint_input(chat, rows - 1, columns);
     refresh();
 }
@@ -725,6 +724,7 @@ int mini_terminal_chat(MiniOptions options)
     if (!screen) {
         return -1;
     }
+    options.quiet_backend = true;
     Chat chat = {
         .worker = {
             .lock = PTHREAD_MUTEX_INITIALIZER,

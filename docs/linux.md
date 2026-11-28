@@ -27,7 +27,8 @@ is sent after the next successful load. Model switching is available when
 the current operation finishes.
 
 The transcript shows responses as they stream. It formats Markdown headings,
-emphasis, lists, quotes, links, and code. The header reports the active file,
+emphasis, lists, quotes, links, and code. A horizontal rule separates the
+scrolling transcript from the fixed header. The header reports the active file,
 resident memory, process CPU usage, decode throughput and time to first token.
 The throughput averages the token intervals from the first generated token to
 the latest one, including at the end of the response.
@@ -73,8 +74,23 @@ conversation budget. For example, run
 AVX-512BW and F16C CPU build, and four inference threads, budgets of
 8,192 tokens and above select the Q8_0 attention cache for the whole
 conversation. Short requests in that mode also use Q8_0. The
-4,096-token default uses F16. [CPU benchmark results](optimization/lfm3-cache-attention-fr-en-2026-11-27.md)
+4,096-token default uses F16. [CPU benchmark results](optimization/lfm3-attention-cache-2026-11-27.md)
 
-Use `mini-inference-bench` for performance experiments on one or more prompts.
 If CMake reports that the project has moved, configure a fresh build
 directory with `-B`. The cache stores absolute paths.
+
+## Benchmark
+
+Use the separate benchmark with LFM3 1.7B Q4_K_M and an ordinary prompt.
+
+```sh
+cmake --build build --target mini-inference-bench --parallel 4
+model=/home/charly/Documents/Autres/IA-models/LFM3-1.7B-Q4_K_M.gguf
+./build/mini-inference-bench --model "$model" --threads 4 --context 4096 \
+  --seed 2026 --max-tokens 128 --prompt "Explain how the Linux page cache works."
+```
+
+Pass `--prompt` multiple times to reuse the context across turns. To compare
+builds, save the baseline executable and run both binaries with identical
+arguments, alternating which one runs first. Compare the median decode rates
+and use `cmp` on the captured standard output to check for identical replies.

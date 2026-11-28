@@ -167,9 +167,8 @@ static int auto_threads(void)
 
 static void log_error(enum ggml_log_level level, const char *text, void *data)
 {
-    (void)data;
-    if (level == GGML_LOG_LEVEL_ERROR) {
-        fputs(text, stderr);
+    if (data && level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, data);
     }
 }
 
@@ -243,7 +242,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
         return NULL;
     }
 
-    llama_log_set(log_error, NULL);
+    llama_log_set(log_error, options->quiet_backend ? NULL : stderr);
     llama_backend_init();
     struct llama_model_params model = llama_model_default_params();
     model.n_gpu_layers = 0;
