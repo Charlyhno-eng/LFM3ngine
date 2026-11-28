@@ -1,11 +1,120 @@
 #define _POSIX_C_SOURCE 200809L
 #include "engine.h"
 #include "options.h"
+#include "terminal_chat.h"
 #include "terminal_io.h"
 
+#include <locale.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+
+static atomic_bool cancel;
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "The SIGINT cancellation flag must be lock-free.");
+
+static void interrupt(int signal)
+{
+    (void)signal;
+    atomic_store_explicit(&cancel, true, memory_order_relaxed);
+}
+
+static int run_lines(MiniOptions options)
+{
+    struct sigaction action = { .sa_handler = interrupt };
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+
+    const bool interactive = isatty(STDIN_FILENO);
+    const char *default_model = options.model_path;
+    char *line = NULL;
+    size_t capacity = 0;
+    MiniEngine *engine = NULL;
+    bool had_load = false;
+    int status = 0;
+    while (!atomic_load_explicit(&cancel, memory_order_relaxed)) {
+        if (interactive) {
+            fputs(engine || default_model ? "> " : "/model <GGUF path> > ", stderr);
+        }
+        if (getline(&line, &capacity, stdin) < 0) {
+            status = status || ferror(stdin);
+            break;
+        }
+        if (atomic_load_explicit(&cancel, memory_order_relaxed)) {
+            break;
+        }
+        char *question = mini_trim_line(line);
+        if (!*question) {
+            continue;
+        }
+        if (!strcmp(question, "/quit")) {
+            break;
+        }
+        if (!strcmp(question, "/help")) {
+            fputs("/model [path]   /new   /quit   Ctrl+C to exit\n", stderr);
+            continue;
+        }
+        if (!strcmp(question, "/new")) {
+            if (engine) {
+                mini_reset(engine);
+            }
+            continue;
+        }
+
+        const char *path = mini_model_argument(question);
+        // Without a default, keep accepting a bare GGUF path as the first input.
+        if (!path && !engine && !default_model && !had_load) {
+            path = question;
+        }
+        if (path || !engine) {
+            options.model_path = path && *path ? path : default_model;
+            if (!options.model_path) {
+                fputs("Set MINI_MODEL or enter /model followed by a GGUF path.\n", stderr);
+                status = 1;
+                continue;
+            }
+            mini_close(engine);
+            had_load = true;
+            const char *error;
+            engine = mini_open(&options, &cancel, &error);
+            if (atomic_load_explicit(&cancel, memory_order_relaxed)) {
+                break;
+            }
+            if (!engine) {
+                fprintf(stderr, "%s (%s)\n", error, options.model_path);
+                status = 1;
+                continue;
+            }
+            if (interactive) {
+                fprintf(stderr, "Loaded %s\n", options.model_path);
+            }
+            if (path) {
+                continue;
+            }
+        }
+
+        const MiniResources before = mini_resources();
+        const MiniResult result = mini_generate(engine, question, &cancel, mini_print_output, NULL);
+        mini_report_stats(result.stats);
+        if (atomic_load_explicit(&cancel, memory_order_relaxed)) {
+            break;
+        }
+        const MiniResources after = mini_resources();
+        fprintf(stderr, "RAM %.1f MiB | CPU %.0f %%\n", after.rss_mib, mini_cpu_percent(before, after));
+        if (result.error) {
+            fprintf(stderr, "%s\n", result.error);
+        } else if (result.status == MINI_LIMIT) {
+            fputs("Response limit reached.\n", stderr);
+        }
+        if (result.context_reset) {
+            fputs("Context reset.\n", stderr);
+        }
+    }
+    free(line);
+    mini_close(engine);
+    return atomic_load_explicit(&cancel, memory_order_relaxed) ? 128 + SIGINT : status;
+}
 
 int main(int argc, char **argv)
 {
@@ -14,57 +123,18 @@ int main(int argc, char **argv)
         return 2;
     }
     MiniOptions options = {
+        .model_path = mini_default_model(),
         .context = mini_default_context(),
         .max_tokens = DEFAULT_MAX_TOKENS,
         .seed = UINT32_MAX,
     };
-    char *path = NULL;
-    size_t path_capacity = 0;
-    const bool interactive = isatty(STDIN_FILENO);
-    options.model_path = mini_default_model();
-    if (!options.model_path || !*options.model_path) {
-        if (interactive) {
-            fputs("GGUF model path: ", stderr);
-        }
-        ssize_t length = getline(&path, &path_capacity, stdin);
-        while (length > 0 && (path[length - 1] == '\r' || path[length - 1] == '\n')) {
-            path[--length] = '\0';
-        }
-        if (length <= 0) {
-            fputs("Enter a GGUF model path or set MINI_MODEL.\n", stderr);
-            free(path);
-            return 1;
-        }
-        options.model_path = path;
-    }
-
-    atomic_bool cancel = false;
-    const char *error;
-    MiniEngine *engine = mini_open(&options, &cancel, &error);
-    if (!engine) {
-        fprintf(stderr, "%s (%s)\n", error, options.model_path);
-        free(path);
-        return 1;
-    }
-    free(path);
-
-    char *question = NULL;
-    size_t capacity = 0;
-    if (interactive) {
-        fputs("> ", stderr);
-    }
-    while (getline(&question, &capacity, stdin) >= 0) {
-        const MiniResult result = mini_generate(engine, question, &cancel, mini_print_output, NULL);
-        mini_report_stats(result.stats);
-        if (result.error) {
-            fprintf(stderr, "%s\n", result.error);
-        }
-        if (interactive) {
-            fputs("> ", stderr);
+    setlocale(LC_CTYPE, "");
+    const char *term = getenv("TERM");
+    if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && term && *term && strcmp(term, "dumb")) {
+        const int status = mini_terminal_chat(options);
+        if (status >= 0) {
+            return status;
         }
     }
-    const int status = ferror(stdin) ? 1 : 0;
-    free(question);
-    mini_close(engine);
-    return status;
+    return run_lines(options);
 }

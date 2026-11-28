@@ -43,6 +43,94 @@ function(mini_restrict_llama_to_lfm target)
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
+function(mini_compact_llama_bpe target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(vocab_source "llama-vocab.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${vocab_source}")
+    file(READ "${source_dir}/${vocab_source}" vocab_code)
+
+    set(ranks_start "    struct pair_hash {")
+    set(ranks_end "    std::unordered_map<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks;\n")
+    set(find_rank "pimpl->bpe_ranks.find(std::make_pair(token_left, token_right))")
+    set(write_merge "pair.first.first + \" \" + pair.first.second")
+    string(FIND "${vocab_code}" "${ranks_start}" start)
+    string(FIND "${vocab_code}" "${ranks_end}" end)
+    string(FIND "${vocab_code}" "${find_rank}" lookup)
+    string(FIND "${vocab_code}" "${write_merge}" serialization)
+    if(NOT vocab_source IN_LIST sources OR start EQUAL -1 OR end LESS_EQUAL start
+            OR lookup EQUAL -1 OR serialization EQUAL -1)
+        message(FATAL_ERROR "Review BPE merge storage when updating llama.cpp.")
+    endif()
+
+    set(compact_ranks [=[    // Store merge spelling once. The views stay valid for the lifetime of the ranks.
+    std::vector<char> bpe_merge_text;
+    using bpe_pair = std::pair<std::string_view, std::string_view>;
+    struct pair_hash {
+        size_t operator()(const bpe_pair & key) const {
+            const std::hash<std::string_view> hash;
+            return hash(key.first) ^ (hash(key.second) << 1);
+        }
+    };
+    std::unordered_map<bpe_pair, int, pair_hash> bpe_ranks;
+
+    void load_bpe_ranks(const gguf_context * ctx, int merges_keyidx) {
+        const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
+        size_t bytes = 0;
+        for (int i = 0; i < n_merges; ++i) {
+            bytes += strlen(gguf_get_arr_str(ctx, merges_keyidx, i)) + 1;
+        }
+        bpe_merge_text.resize(bytes);
+        bpe_ranks.reserve(n_merges);
+        char * next = bpe_merge_text.data();
+        for (int i = 0; i < n_merges; ++i) {
+            const char * word = gguf_get_arr_str(ctx, merges_keyidx, i);
+            const size_t length = strlen(word);
+            memcpy(next, word, length + 1);
+            const char * sep = length ? strchr(next + 1, ' ') : nullptr;
+            bpe_pair key;
+            if (sep) {
+                key.first = std::string_view(next, sep - next);
+                key.second = std::string_view(sep + 1, next + length - sep - 1);
+            }
+            bpe_ranks.emplace(key, i);
+            next += length + 1;
+        }
+    }
+]=])
+    string(LENGTH "${ranks_end}" length)
+    math(EXPR end "${end} + ${length}")
+    string(SUBSTRING "${vocab_code}" 0 ${start} before)
+    string(SUBSTRING "${vocab_code}" ${end} -1 after)
+    set(vocab_code "${before}${compact_ranks}${after}")
+
+    set(load_start "                const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);")
+    set(load_end "                    bpe_ranks.emplace(std::make_pair(std::move(first), std::move(second)), i);\n                }")
+    foreach(block RANGE 1 2)
+        string(FIND "${vocab_code}" "${load_start}" start)
+        string(FIND "${vocab_code}" "${load_end}" end)
+        if(start EQUAL -1 OR end LESS_EQUAL start)
+            message(FATAL_ERROR "Review BPE merge loading when updating llama.cpp.")
+        endif()
+        string(LENGTH "${load_end}" length)
+        math(EXPR end "${end} + ${length}")
+        string(SUBSTRING "${vocab_code}" 0 ${start} before)
+        string(SUBSTRING "${vocab_code}" ${end} -1 after)
+        set(vocab_code "${before}                load_bpe_ranks(ctx, merges_keyidx);${after}")
+    endforeach()
+    string(REPLACE "${find_rank}" "pimpl->bpe_ranks.find({token_left, token_right})" vocab_code "${vocab_code}")
+    string(REPLACE "${write_merge}" "std::string(pair.first.first).append(\" \").append(pair.first.second)"
+        vocab_code "${vocab_code}")
+
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-vocab-mini.cpp")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "#include <string_view>\n${vocab_code}" @ONLY)
+    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    list(REMOVE_ITEM sources "${vocab_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
 function(mini_enable_lfm3_draft target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)

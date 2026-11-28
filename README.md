@@ -1,18 +1,20 @@
 # Mini Inference
 
-Mini Inference is a lightweight Linux chat for LiquidAI LFM3 1.7B. Choose the local GGUF in GTK and stream replies from your CPU.
+Mini Inference is a lightweight terminal chat for local LiquidAI LFM text models on Linux.
 
 ```sh
-./build-gtk-verified/mini-inference
+./build/mini-inference
 ```
+
+- `Ctrl+C` quitte le chat. `/stop` arrête la réponse en cours.
+- `/new` ouvre une nouvelle conversation.
+- `/model <chemin>` change de modèle.
+- `/help` affiche les raccourcis. `Ctrl+D` quitte le chat quand l’invite est vide.
 
 ## Install on Debian or Ubuntu
 
 ```sh
-sudo apt install build-essential cmake pkg-config libgtk-3-dev ca-certificates
-```
-
-```sh
-cmake -S . -B build-gtk-verified
-cmake --build build-gtk-verified --target mini-inference --parallel 4
+sudo apt install build-essential cmake libncurses-dev ca-certificates
+cmake -S . -B build
+cmake --build build --target mini-inference --parallel 4
 ```

@@ -11,6 +11,5 @@ typedef struct {
 } MiniEngineApi;
 
 extern const MiniEngineApi mini_engine_api_v1;
-const MiniEngineApi *mini_load_engine(void **module);
 
 #endif

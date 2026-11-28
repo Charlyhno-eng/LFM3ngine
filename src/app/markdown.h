@@ -1,10 +1,6 @@
-#ifndef MINI_MARKDOWN_H
-#define MINI_MARKDOWN_H
+#pragma once
 
-#include <gtk/gtk.h>
+#include <curses.h>
+#include <stddef.h>
 
-void mini_markdown_create_tags(GtkTextBuffer *buffer);
-void mini_markdown_update(GtkTextBuffer *buffer, GtkTextMark *start, GtkTextBuffer *scratch,
-                          const char *text, gsize length);
-
-#endif
+void mini_markdown_render(WINDOW *view, const char *text, size_t length);

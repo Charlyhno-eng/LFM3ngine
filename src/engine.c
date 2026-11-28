@@ -14,7 +14,11 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #ifdef __linux__
+#include <limits.h>
 #include <sched.h>
 #endif
 
@@ -84,6 +88,63 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec / 1000000000.0;
 }
 
+#ifdef __linux__
+static int quota_threads(int limit)
+{
+    if (limit == 1) {
+        return limit;
+    }
+    FILE *groups = fopen("/proc/thread-self/cgroup", "r");
+    if (!groups) {
+        return limit;
+    }
+    char line[PATH_MAX];
+    char *group = NULL;
+    while (fgets(line, sizeof(line), groups)) {
+        if (strncmp(line, "0::/", 4) == 0) {
+            char *end = strchr(line, '\n');
+            if (end) {
+                *end = '\0';
+                group = line + 3;
+            }
+            break;
+        }
+    }
+    fclose(groups);
+    if (!group || (strncmp(group, "/..", 3) == 0 && (group[3] == '/' || group[3] == '\0'))) {
+        return limit;
+    }
+    if (group[1] == '\0') {
+        group[0] = '\0';
+    }
+
+    // An ancestor's bandwidth limit applies even when the leaf has no cpu.max.
+    for (;;) {
+        char path[PATH_MAX];
+        const int length = snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cpu.max", group);
+        if (length > 0 && (size_t)length < sizeof(path)) {
+            FILE *cpu = fopen(path, "r");
+            if (cpu) {
+                unsigned long long quota, period;
+                if (fscanf(cpu, "%llu %llu", &quota, &period) == 2 && period) {
+                    // Prefer whole cores to workers that spend part of each period throttled.
+                    const unsigned long long cores = quota / period;
+                    if (cores < (unsigned)limit) {
+                        limit = cores ? (int)cores : 1;
+                    }
+                }
+                fclose(cpu);
+            }
+        }
+        char *parent = strrchr(group, '/');
+        if (!parent || limit == 1) {
+            return limit;
+        }
+        *parent = '\0';
+    }
+}
+#endif
+
 static int auto_threads(void)
 {
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -96,7 +157,12 @@ static int auto_threads(void)
     if (cpus <= 0) {
         return 1;
     }
-    return cpus < MAX_AUTO_THREADS ? (int)cpus : MAX_AUTO_THREADS;
+    const int limit = cpus < MAX_AUTO_THREADS ? (int)cpus : MAX_AUTO_THREADS;
+#ifdef __linux__
+    return quota_threads(limit);
+#else
+    return limit;
+#endif
 }
 
 static void log_error(enum ggml_log_level level, const char *text, void *data)
@@ -302,6 +368,10 @@ void mini_close(MiniEngine *engine)
     llama_model_free(engine->model);
     llama_backend_free();
     free(engine);
+#ifdef __GLIBC__
+    // Return unused heap pages before this process opens another model.
+    malloc_trim(0);
+#endif
 }
 
 void mini_reset(MiniEngine *engine)

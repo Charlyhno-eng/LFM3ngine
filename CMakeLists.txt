@@ -1,8 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 project(mini_inference VERSION 0.1.0 LANGUAGES C CXX)
 
-option(MINI_GUI "Build the GTK 3 interface" ON)
-option(MINI_X11_MUSL "Build the X11 welcome screen with static musl and XCB" OFF)
 option(MINI_SPECULATIVE_BENCH "Enable experimental LFM3 self-drafting in the benchmark" OFF)
 
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -21,19 +19,8 @@ set(GGML_BLAS OFF CACHE BOOL "Build the BLAS backend")
 set(GGML_METAL OFF CACHE BOOL "Build the Metal backend")
 set(GGML_OPENMP OFF)
 
-if(MINI_GUI)
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
-    pkg_check_modules(XCB QUIET IMPORTED_TARGET xcb)
-    pkg_check_modules(GDK_X11 QUIET gdk-x11-3.0)
-    # The GTK engine module links the static backend archives.
-    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-endif()
-
-if(MINI_X11_MUSL AND (NOT MINI_GUI OR NOT XCB_FOUND OR NOT GDK_X11_FOUND OR CMAKE_CROSSCOMPILING))
-    message(FATAL_ERROR "MINI_X11_MUSL requires a native GTK build with X11 support")
-endif()
-
+# The inference module links the static backend archives.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 include(FetchContent)
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
@@ -45,6 +32,7 @@ FetchContent_Declare(llama_cpp
 FetchContent_MakeAvailable(llama_cpp)
 include(cmake/Lfm3Backend.cmake)
 mini_restrict_llama_to_lfm(llama)
+mini_compact_llama_bpe(llama)
 if(MINI_SPECULATIVE_BENCH)
     mini_enable_lfm3_draft(llama)
 endif()
@@ -73,60 +61,41 @@ if(mini_q8_attention)
     target_compile_definitions(mini-engine PRIVATE MINI_CPU_Q8_ATTENTION)
 endif()
 
-if(MINI_GUI)
-    FetchContent_Declare(cmark
-        URL https://codeload.github.com/commonmark/cmark/tar.gz/refs/tags/0.31.1
-        URL_HASH SHA256=3da93db5469c30588cfeb283d9d62edfc6ded9eb0edc10a4f5bbfb7d722ea802
-    )
-    function(mini_add_cmark)
-        set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
-        set(BUILD_TESTING OFF)
-        set(BUILD_SHARED_LIBS OFF)
-        FetchContent_MakeAvailable(cmark)
-        set_target_properties(cmark_exe PROPERTIES EXCLUDE_FROM_ALL TRUE)
-    endfunction()
-    mini_add_cmark()
+FetchContent_Declare(cmark
+    URL https://codeload.github.com/commonmark/cmark/tar.gz/refs/tags/0.31.1
+    URL_HASH SHA256=3da93db5469c30588cfeb283d9d62edfc6ded9eb0edc10a4f5bbfb7d722ea802
+)
+function(mini_add_cmark)
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+    set(BUILD_TESTING OFF)
+    set(BUILD_SHARED_LIBS OFF)
+    FetchContent_MakeAvailable(cmark)
+    set_target_properties(cmark_exe PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endfunction()
+mini_add_cmark()
 
-    set(MINI_GTK_TARGET mini-inference)
-    if(XCB_FOUND AND GDK_X11_FOUND)
-        set(MINI_GTK_TARGET mini-inference-gtk)
-        add_executable(mini-inference src/app/welcome_x11.c)
-        target_compile_features(mini-inference PRIVATE c_std_11)
-        if(MINI_X11_MUSL)
-            include(cmake/X11Musl.cmake)
-            mini_link_x11_musl(mini-inference)
-        else()
-            target_link_libraries(mini-inference PRIVATE PkgConfig::XCB)
-        endif()
-        add_dependencies(mini-inference mini-inference-gtk)
-    endif()
-    add_executable(${MINI_GTK_TARGET}
-        src/app/gtk_main.c src/app/gui.c src/app/markdown.c src/app/engine_loader.c)
-    target_include_directories(${MINI_GTK_TARGET} PRIVATE src)
-    target_compile_features(${MINI_GTK_TARGET} PRIVATE c_std_11)
-    target_link_libraries(${MINI_GTK_TARGET} PRIVATE PkgConfig::GTK3 cmark ${CMAKE_DL_LIBS})
-    if(XCB_FOUND AND GDK_X11_FOUND)
-        target_compile_definitions(${MINI_GTK_TARGET} PRIVATE MINI_X11_WELCOME)
-        target_compile_options(${MINI_GTK_TARGET} PRIVATE -Wall -Wextra -Wpedantic)
-        target_link_options(${MINI_GTK_TARGET} PRIVATE $<$<CONFIG:Release>:LINKER:--strip-all>)
-    endif()
-
-    add_library(mini-inference-engine MODULE src/app/engine_module.c)
-    target_link_libraries(mini-inference-engine PRIVATE mini-engine)
-    target_link_options(mini-inference-engine PRIVATE
-        LINKER:--exclude-libs,ALL
-        $<$<CONFIG:Release>:LINKER:--strip-all>)
-    set_target_properties(mini-inference-engine PROPERTIES
-        PREFIX ""
-        LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:${MINI_GTK_TARGET}>")
-
-    add_dependencies(${MINI_GTK_TARGET} mini-inference-engine)
-else()
-    add_executable(mini-inference src/app/main.c src/app/terminal_io.c)
-    target_link_libraries(mini-inference PRIVATE mini-engine)
-endif()
+set(CURSES_NEED_WIDE TRUE)
+find_package(Curses REQUIRED)
+find_package(Threads REQUIRED)
+add_executable(mini-inference
+    src/app/main.c
+    src/app/engine_loader.c
+    src/app/terminal_chat.c
+    src/app/terminal_io.c
+    src/app/markdown.c)
+target_include_directories(mini-inference PRIVATE src ${CURSES_INCLUDE_DIRS})
+target_compile_features(mini-inference PRIVATE c_std_11)
+target_link_libraries(mini-inference PRIVATE cmark ${CURSES_LIBRARIES} Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_options(mini-inference PRIVATE -Wall -Wextra -Wpedantic)
 target_link_options(mini-inference PRIVATE $<$<CONFIG:Release>:LINKER:--strip-all>)
+
+add_library(mini-inference-engine MODULE src/app/engine_module.c)
+target_link_libraries(mini-inference-engine PRIVATE mini-engine)
+target_link_options(mini-inference-engine PRIVATE
+    LINKER:--exclude-libs,ALL
+    $<$<CONFIG:Release>:LINKER:--strip-all>)
+set_target_properties(mini-inference-engine PROPERTIES PREFIX "")
+add_dependencies(mini-inference mini-inference-engine)
 
 add_executable(mini-inference-bench EXCLUDE_FROM_ALL
     src/app/benchmark.c

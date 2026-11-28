@@ -1,6 +1,6 @@
 # Documentation
 
-- [Linux usage](linux.md) covers GTK, the terminal build and desktop troubleshooting.
+- [Linux usage](linux.md) covers the interactive chat, its shortcuts and redirected input.
 - [Architecture](architecture.md) maps the source directories, build targets and conversation state.
 - [LFM3 decode benchmarks](optimization/lfm3-q4-k-m-decode.md) records the CPU and GPU comparisons.
 - [LFM3 memory allocation and CPU placement](optimization/lfm3-cpu-memory.md) records resident memory and decode measurements for demand-paged CPU buffers.
@@ -20,3 +20,6 @@
 - [Débit au fil d’une réponse longue](optimization/lfm3-debit-reponses-longues-2026-11-27.md) mesure le débit par tranche et décrit le noyau d’attention F16 groupé.
 - [Débit au fil d’une conversation](optimization/lfm3-debit-conversation-2026-11-27.md) mesure l’effet de l’historique sur quatre tours.
 - [Débit CPU et recherches de novembre 2026](optimization/lfm3-debit-cpu-2026-11-28.md) mesure le décodage sur des réponses naturelles et chiffre les conditions de rentabilité d’un brouillon par blocs.
+- [Prototype Wavefront pour LFM3 sur CPU](optimization/lfm3-wavefront-cpu-2026-11-28.md) compare le débit de génération, le coût de la vérification par blocs et la mémoire.
+- [Allocation CPU et RAM de LFM3](optimization/lfm3-allocation-cpu-ram-2026-11-28.md) mesure les quotas CPU, le tokenizer compact et la restitution du tas.
+- [Migration vers le terminal](optimization/lfm3-migration-terminal-2026-11-28.md) mesure le RSS à l’accueil et vérifie le débit moteur.
