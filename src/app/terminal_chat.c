@@ -1,8 +1,8 @@
 #define _XOPEN_SOURCE 700
 #include "terminal_chat.h"
-#include "markdown.h"
 #include "terminal_io.h"
 
+#include <curses.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -101,13 +101,14 @@ static bool append(Text *text, const char *bytes, size_t length)
     if (!length) {
         return true;
     }
-    if (length > SIZE_MAX - text->length) {
+    if (length >= SIZE_MAX - text->length) {
         return false;
     }
     const size_t needed = text->length + length;
-    if (needed > text->capacity) {
-        const size_t grown = text->capacity <= SIZE_MAX / 2 ? text->capacity * 2 : needed;
-        const size_t capacity = needed > grown ? needed : grown;
+    const size_t required_capacity = needed + 1;
+    if (required_capacity > text->capacity) {
+        const size_t grown = text->capacity <= SIZE_MAX / 2 ? text->capacity * 2 : required_capacity;
+        const size_t capacity = required_capacity > grown ? required_capacity : grown;
         char *buffer = realloc(text->bytes, capacity);
         if (!buffer) {
             return false;
@@ -117,6 +118,7 @@ static bool append(Text *text, const char *bytes, size_t length)
     }
     memcpy(text->bytes + text->length, bytes, length);
     text->length = needed;
+    text->bytes[needed] = '\0';
     return true;
 }
 
@@ -467,7 +469,9 @@ static void paint_transcript(Chat *chat, int columns, int height)
                 wattroff(pad, A_BOLD);
                 chat->reply_row = getcury(pad);
             }
-            mini_markdown_render(pad, turn->reply.bytes, turn->reply.length);
+            if (turn->reply.length) {
+                waddstr(pad, turn->reply.bytes);
+            }
         }
         chat->transcript_rows = getcury(pad) + 1;
         chat->rebuild = false;

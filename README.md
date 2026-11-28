@@ -9,7 +9,7 @@ Mini Inference is a lightweight terminal chat for local LiquidAI LFM text models
 ## Install on Debian or Ubuntu
 
 ```sh
-sudo apt install build-essential cmake libncurses-dev ca-certificates
+sudo apt install build-essential cmake libncurses-dev
 cmake -S . -B build
 cmake --build build --target mini-inference --parallel 4
 ```

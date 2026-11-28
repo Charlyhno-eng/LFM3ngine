@@ -131,51 +131,6 @@ function(mini_compact_llama_bpe target)
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
-function(mini_enable_lfm3_draft target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
-    set(model_source "${source_dir}/models/lfm3.cpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${model_source}")
-    file(READ "${model_source}" model_code)
-    set(ffn_start "        auto * ffn_norm_out =")
-    set(ffn_end "\n        cur = build_cvec(cur, il);")
-    string(FIND "${model_code}" "${ffn_start}" start)
-    string(FIND "${model_code}" "${ffn_end}" end)
-    if(NOT model_source IN_LIST sources OR start EQUAL -1 OR end LESS_EQUAL start)
-        message(FATAL_ERROR "Review the experimental LFM3 drafter when updating llama.cpp.")
-    endif()
-
-    string(SUBSTRING "${model_code}" 0 ${start} before_ffn)
-    math(EXPR ffn_length "${end} - ${start}")
-    string(SUBSTRING "${model_code}" ${start} ${ffn_length} ffn)
-    string(SUBSTRING "${model_code}" ${end} -1 after_ffn)
-    string(REGEX REPLACE "(^|\n)        " "\\1            " ffn "${ffn}")
-    set(condition [=[        // Negative offsets select the draft graph for this experiment.
-        const int32_t offset = cparams.nextn_layer_offset;
-        const uint32_t skip_ffn = offset < 0 ? 0u - (uint32_t) offset : 0u;
-        if (il >= 24 || (skip_ffn & (1u << il)) == 0) {
-]=])
-    set(setter [=[
-extern "C" {
-void mini_lfm3_set_draft_mask(llama_context * ctx, uint32_t mask);
-
-void mini_lfm3_set_draft_mask(llama_context * ctx, uint32_t mask) {
-    // LFM3 has no NextN layers. The existing offset already participates in
-    // graph reuse checks, so the full and draft graphs never share a cache key.
-    llama_set_nextn_layer_offset(ctx, -(int32_t) mask);
-}
-}
-]=])
-    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-lfm3-draft.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT
-        "#include \"llama-ext.h\"\n${before_ffn}${condition}${ffn}        }\n${after_ffn}${setter}" @ONLY)
-    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
-        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON INCLUDE_DIRECTORIES "${source_dir}/models")
-    list(REMOVE_ITEM sources "${model_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
-endfunction()
-
 function(mini_allocate_cpu_buffers_on_demand target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
@@ -188,6 +143,12 @@ function(mini_allocate_cpu_buffers_on_demand target)
         message(FATAL_ERROR "Review the CPU buffer allocator when updating llama.cpp.")
     endif()
 
+    set(unmap_buffer [=[
+static void mini_unmap_cpu_buffer(ggml_backend_buffer_t buffer) {
+    munmap(buffer->context, buffer->size);
+}
+
+]=])
     set(mapped_allocator [=[
     // Large CPU buffers include the attention cache. Keep untouched pages
     // backed by the kernel's zero page instead of faulting them in with memset.
@@ -195,9 +156,7 @@ function(mini_allocate_cpu_buffers_on_demand target)
         void * data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (data != MAP_FAILED) {
             auto iface = ggml_backend_cpu_buffer_i;
-            iface.free_buffer = [](ggml_backend_buffer_t buffer) {
-                munmap(buffer->context, buffer->size);
-            };
+            iface.free_buffer = mini_unmap_cpu_buffer;
             iface.clear = [](ggml_backend_buffer_t buffer, uint8_t value) {
                 if (value != 0 || madvise(buffer->context, buffer->size, MADV_DONTNEED) != 0) {
                     ggml_backend_cpu_buffer_clear(buffer, value);
@@ -207,10 +166,70 @@ function(mini_allocate_cpu_buffers_on_demand target)
         }
     }
 ]=])
-    string(REPLACE "${allocator}" "${allocator}${mapped_allocator}" backend_code "${backend_code}")
+    string(REPLACE "${allocator}" "${unmap_buffer}${allocator}${mapped_allocator}" backend_code "${backend_code}")
+    set(discard_scratch [=[
+extern "C" {
+GGML_API void mini_discard_cpu_compute_buffer(ggml_backend_buffer_t buffer);
+void mini_discard_cpu_graph_buffers(ggml_gallocr_t allocator);
+GGML_API void mini_discard_cpu_sched_buffers(ggml_backend_sched_t sched);
+
+void mini_discard_cpu_compute_buffer(ggml_backend_buffer_t buffer) {
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE && buffer->iface.free_buffer == mini_unmap_cpu_buffer) {
+        madvise(buffer->context, buffer->size, MADV_DONTNEED);
+    }
+}
+
+void mini_discard_cpu_sched_buffers(ggml_backend_sched_t sched) {
+    mini_discard_cpu_graph_buffers(sched->galloc);
+}
+}
+]=])
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-backend-mini.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "#include <sys/mman.h>\n${backend_code}" @ONLY)
+    file(CONFIGURE OUTPUT "${generated_source}"
+        CONTENT "#include <sys/mman.h>\n${backend_code}\n${discard_scratch}" @ONLY)
     list(REMOVE_ITEM sources "${backend_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
+function(mini_tune_cpu_graph_buffers target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(alloc_source "ggml-alloc.c")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${alloc_source}")
+    file(READ "${source_dir}/${alloc_source}" alloc_code)
+    set(inplace_check "        if (ggml_op_can_inplace(node->op)) {")
+    string(FIND "${alloc_code}" "${inplace_check}" inplace_pos)
+    if(NOT alloc_source IN_LIST sources OR inplace_pos EQUAL -1)
+        message(FATAL_ERROR "Review CPU graph buffer reuse when updating llama.cpp.")
+    endif()
+    set(inplace_swiglu [=[        // The CPU split SwiGLU reads both values before writing each result.
+        // The allocator's existing lifetime and layout checks still apply.
+        const bool inplace_swiglu = node->op == GGML_OP_GLU && node->type == GGML_TYPE_F32 &&
+                node->src[1] && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
+                galloc->bufts[buffer_id] == ggml_backend_cpu_buffer_type();
+        if (inplace_swiglu || ggml_op_can_inplace(node->op)) {]=])
+    string(REPLACE "${inplace_check}" "${inplace_swiglu}" alloc_code "${alloc_code}")
+    set(discard_scratch [=[
+GGML_API void mini_discard_cpu_compute_buffer(ggml_backend_buffer_t buffer);
+void mini_discard_cpu_graph_buffers(ggml_gallocr_t allocator);
+
+void mini_discard_cpu_graph_buffers(ggml_gallocr_t allocator) {
+    for (int i = 0; i < allocator->n_buffers; ++i) {
+        if (allocator->bufts[i] == ggml_backend_cpu_buffer_type() && allocator->buffers[i]) {
+            struct vbuffer * buf = allocator->buffers[i];
+            for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[c]; ++c) {
+                mini_discard_cpu_compute_buffer(buf->chunks[c]);
+            }
+            // The allocator shares one buffer set for each buffer type.
+            return;
+        }
+    }
+}
+]=])
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-alloc-mini.c")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${alloc_code}\n${discard_scratch}" @ONLY)
+    list(REMOVE_ITEM sources "${alloc_source}")
     list(APPEND sources "${generated_source}")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()

@@ -5,7 +5,6 @@
 | `src/app/main.c` | Start the terminal chat or handle line-oriented input and output. |
 | `src/app/engine_loader.c`, `src/app/engine_module.*` | Connect the chat to the inference engine when it first opens a model. |
 | `src/app/terminal_chat.c` | Manage the transcript, editor, history, and inference worker in the interactive terminal. |
-| `src/app/markdown.c` | Render CommonMark nodes into the terminal transcript. |
 | `src/app/benchmark.c` | Parse benchmark flags and run one or more prompts. |
 | `src/app/options.h`, `src/app/terminal_io.*` | Share chat defaults, plain streams, and resource sampling. |
 | `src/engine.c`, `src/engine.h` | Load the LFM model, assemble its ChatML prompt, own the conversation state, and stream final answer tokens through a callback. |
@@ -14,9 +13,11 @@
 
 The terminal chat loads the adjacent engine module when it opens a model.
 The module and benchmark use the same C11 `mini-engine` target.
-All application and backend source files under `src/` are C. Building
-llama.cpp and the generated adaptations of its sources requires C++.
-The interactive terminal starts its worker on demand.
+The chat and engine entry points are C. Building llama.cpp and its
+adaptations requires C++.
+The ncurses interface starts its worker on demand and displays the model's
+Markdown as plain text. A build with `MINI_TERMINAL_UI=OFF` uses the
+line-oriented interface for all input and removes the ncurses dependency.
 The worker owns the engine and serializes loading, generation, reset, and
 shutdown. It closes the current model before opening another. The terminal
 loop draws the transcript and handles input while the worker runs. The

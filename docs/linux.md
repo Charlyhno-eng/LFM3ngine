@@ -1,9 +1,17 @@
 # Linux usage
 
-Building requires CMake 3.22 or later, C and C++ compilers, and the
-wide-character ncurses development library. The first configuration
-downloads the pinned llama.cpp and cmark sources. Build and launch commands
-are in the [root README](../README.md).
+Building requires CMake 3.22 or later and C and C++ compilers. The default
+interactive interface also needs the wide-character ncurses development
+library. You can build offline once these tools are installed. CMake
+verifies and extracts the bundled llama.cpp core source archive, including
+its licenses, from `third_party/`. The archive retains the upstream
+`cmake/`, `ggml/`, `include/`, `src/` and `vendor/` directories.
+Build and launch commands are in the
+[root README](../README.md).
+
+Inference runs locally. The engine reads a GGUF already present on the
+machine and uses llama.cpp as a native library. Copy the model to the
+machine and set `MINI_MODEL` to its local path.
 
 ## Terminal chat
 
@@ -26,10 +34,10 @@ If a model fails to load, use `/model` with another file. The queued question
 is sent after the next successful load. Model switching is available when
 the current operation finishes.
 
-The transcript shows responses as they stream. It formats Markdown headings,
-emphasis, lists, quotes, links, and code. A horizontal rule separates the
-scrolling transcript from the fixed header. The header reports the active file,
-resident memory, process CPU usage, decode throughput and time to first token.
+The transcript shows responses as they stream, with their Markdown syntax
+visible. A horizontal rule separates the scrolling transcript from the fixed
+header. The header reports the active file, resident memory, process CPU
+usage, decode throughput and time to first token.
 The throughput averages the token intervals from the first generated token to
 the latest one, including at the end of the response.
 On a multicore machine, 100% CPU corresponds to one fully occupied core.
@@ -59,6 +67,17 @@ also be a bare GGUF path.
 
 ```sh
 printf '%s\n' 'What is a page cache?' 'Give a Linux example.' | ./build/mini-inference
+```
+
+On a machine used for scripts or line-by-line chat, build with ncurses
+disabled. This build uses the same input and output protocol in a terminal
+or over a pipe. Install only `build-essential` and `cmake` on Debian.
+
+```sh
+cmake -S . -B build-minimal -DMINI_TERMINAL_UI=OFF
+cmake --build build-minimal --target mini-inference --parallel 4
+printf '%s\n' 'What is a page cache?' |
+    MINI_MODEL="/path/to/model.gguf" ./build-minimal/mini-inference
 ```
 
 ## Response length

@@ -8,7 +8,7 @@ The optional self-drafting benchmark skips selected feed-forward layers to propo
 | Linux page cache | 23.72 | 19.50 | 13.54 | 38/63 | 48/127 |
 | LRU implementation | 24.42 | 21.97 | 16.92 | 53/63 | 71/108 |
 
-Rates are in tok/s. Draft and verification costs outweighed accepted tokens. The application kept ordinary decoding. To reproduce the experiment, configure with `-DMINI_SPECULATIVE_BENCH=ON`, build the benchmark and compare ordinary runs against `--spec-width 2` and `--spec-width 4`; the default skip mask is `222222` in hexadecimal.
+Rates are in tok/s. Draft and verification costs outweighed accepted tokens. The application kept ordinary decoding, and the experimental implementation was removed from the benchmark. The trial used widths 2 and 4 with the hexadecimal skip mask `222222`.
 
 The original measurement log includes the full trial tables and exact prompt text.
 

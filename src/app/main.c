@@ -1,8 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "engine.h"
 #include "options.h"
-#include "terminal_chat.h"
 #include "terminal_io.h"
+
+#ifdef MINI_TERMINAL_UI
+#include "terminal_chat.h"
+#endif
 
 #include <locale.h>
 #include <signal.h>
@@ -129,6 +132,7 @@ int main(int argc, char **argv)
         .seed = UINT32_MAX,
     };
     setlocale(LC_CTYPE, "");
+#ifdef MINI_TERMINAL_UI
     const char *term = getenv("TERM");
     if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && term && *term && strcmp(term, "dumb")) {
         const int status = mini_terminal_chat(options);
@@ -136,5 +140,6 @@ int main(int argc, char **argv)
             return status;
         }
     }
+#endif
     return run_lines(options);
 }

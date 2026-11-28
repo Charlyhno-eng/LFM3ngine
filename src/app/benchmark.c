@@ -19,10 +19,6 @@ static void usage(FILE *stream, const char *program)
             "  -g, --greedy          Select the most likely token for benchmarking\n"
             "  -p, --prompt TEXT     Ask a question (repeat for consecutive turns)\n"
             "      --report-every N  Report decode throughput every N token intervals\n"
-#ifdef MINI_SPECULATIVE_BENCH
-            "      --spec-width N    Verify up to N positions (2 to 4) per batch\n"
-            "      --skip-ffn MASK   Hex bitmask of FFN layers to skip in the draft\n"
-#endif
             "  -h, --help            Show this help\n", program,
             DEFAULT_CONTEXT, DEFAULT_MAX_TOKENS);
 }
@@ -68,34 +64,12 @@ static void report_output(const char *bytes, size_t length, MiniStats stats, voi
     }
 }
 
-#ifdef MINI_SPECULATIVE_BENCH
-static bool parse_mask(const char *text, uint32_t *mask)
-{
-    if (!(text[0] >= '0' && text[0] <= '9') &&
-        !(text[0] >= 'a' && text[0] <= 'f') &&
-        !(text[0] >= 'A' && text[0] <= 'F')) {
-        return false;
-    }
-    char *end;
-    errno = 0;
-    const unsigned long value = strtoul(text, &end, 16);
-    if (errno || *end || value > 0xffffff) {
-        return false;
-    }
-    *mask = (uint32_t)value;
-    return true;
-}
-#endif
-
 int main(int argc, char **argv)
 {
     MiniOptions options = {
         .context = DEFAULT_CONTEXT,
         .max_tokens = DEFAULT_MAX_TOKENS,
         .seed = UINT32_MAX,
-#ifdef MINI_SPECULATIVE_BENCH
-        .skip_ffn = 0x222222, // Skip FFNs in layers 1, 5, 9, 13, 17 and 21.
-#endif
     };
     const char **questions = calloc((size_t)argc, sizeof(*questions));
     if (!questions) {
@@ -104,10 +78,7 @@ int main(int argc, char **argv)
     }
     int turn_count = 0;
     int report_interval = 0;
-    enum { REPORT_EVERY = 256, SPEC_WIDTH, SKIP_FFN };
-#ifdef MINI_SPECULATIVE_BENCH
-    bool has_mask = false;
-#endif
+    enum { REPORT_EVERY = 256 };
     const struct option flags[] = {
         { "model", required_argument, NULL, 'm' },
         { "threads", required_argument, NULL, 't' },
@@ -117,10 +88,6 @@ int main(int argc, char **argv)
         { "greedy", no_argument, NULL, 'g' },
         { "prompt", required_argument, NULL, 'p' },
         { "report-every", required_argument, NULL, REPORT_EVERY },
-#ifdef MINI_SPECULATIVE_BENCH
-        { "spec-width", required_argument, NULL, SPEC_WIDTH },
-        { "skip-ffn", required_argument, NULL, SKIP_FFN },
-#endif
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -134,7 +101,7 @@ int main(int argc, char **argv)
             options.threads = (int)n;
             break;
         case 'c':
-                if (!parse_number(optarg, MIN_CONTEXT, MAX_CONTEXT, &n)) goto invalid;
+            if (!parse_number(optarg, MIN_CONTEXT, MAX_CONTEXT, &n)) goto invalid;
             options.context = (int)n;
             break;
         case 'n':
@@ -151,16 +118,6 @@ int main(int argc, char **argv)
             if (!parse_number(optarg, 1, 32768, &n)) goto invalid;
             report_interval = (int)n;
             break;
-#ifdef MINI_SPECULATIVE_BENCH
-        case SPEC_WIDTH:
-            if (!parse_number(optarg, 2, 4, &n)) goto invalid;
-            options.speculative_width = (int)n;
-            break;
-        case SKIP_FFN:
-            if (!parse_mask(optarg, &options.skip_ffn)) goto invalid;
-            has_mask = true;
-            break;
-#endif
         case 'h': usage(stdout, argv[0]); free(questions); return 0;
         default: goto invalid;
         }
@@ -168,11 +125,6 @@ int main(int argc, char **argv)
     if (optind < argc) {
         goto invalid;
     }
-#ifdef MINI_SPECULATIVE_BENCH
-    if (has_mask && !options.speculative_width) {
-        goto invalid;
-    }
-#endif
     if (!turn_count) {
         fputs("Pass a benchmark question with --prompt.\n", stderr);
         goto invalid;
@@ -202,16 +154,6 @@ int main(int argc, char **argv)
         const MiniResult result = mini_generate(engine, questions[turn], &cancel,
                                                report.interval ? report_output : mini_print_output, &report);
         mini_report_stats(result.stats);
-#ifdef MINI_SPECULATIVE_BENCH
-        if (options.speculative_width) {
-            fprintf(stderr,
-                    "Speculation: %d/%d drafts accepted across %d batches"
-                    " | draft %.3f s | verify %.3f s\n",
-                    result.stats.drafts_accepted, result.stats.drafts_proposed,
-                    result.stats.verification_batches, result.stats.draft_seconds,
-                    result.stats.verification_seconds);
-        }
-#endif
         if (result.context_reset && turn > 0) {
             fputs("Conversation context reset.\n", stderr);
         }
