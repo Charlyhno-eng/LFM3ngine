@@ -9,12 +9,14 @@
 | `src/app/options.h`, `src/app/terminal_io.*` | Share chat defaults, plain streams, and resource sampling. |
 | `src/engine.c`, `src/engine.h` | Load the LFM model, assemble its ChatML prompt, own the conversation state, and stream final answer tokens through a callback. |
 | `src/backend/` | Implement chat sampling and optimized CPU kernels in C. |
-| `cmake/Lfm3Backend.cmake` | Select LFM model implementations from the pinned llama.cpp release and patch its CPU, model and tokenizer sources at configure time. |
+| `cmake/Lfm3Backend.cmake` | Restrict the model loader to LFM3 and patch the bundled CPU and tokenizer sources at configure time. |
 
 The terminal chat loads the adjacent engine module when it opens a model.
 The module and benchmark use the same C11 `mini-engine` target.
 The chat and engine entry points are C. Building llama.cpp and its
 adaptations requires C++.
+The bundled source archive contains the LFM3 model implementation and the
+GGML CPU backend, including its architecture-specific kernels.
 The ncurses interface starts its worker on demand and displays the model's
 Markdown as plain text. A build with `MINI_TERMINAL_UI=OFF` uses the
 line-oriented interface for all input and removes the ncurses dependency.

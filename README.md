@@ -1,6 +1,6 @@
 # Mini Inference
 
-Mini Inference is a lightweight terminal chat for local LiquidAI LFM text models on Linux.
+Mini Inference is a lightweight terminal chat for running LiquidAI LFM3 locally on a Linux CPU.
 
 ```sh
 ./build/mini-inference

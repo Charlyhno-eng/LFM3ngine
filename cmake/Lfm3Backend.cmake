@@ -1,17 +1,9 @@
 # The pinned llama.cpp release builds every model implementation by default.
 # Keep its shared loader and kernels and replace only its model factory.
-function(mini_restrict_llama_to_lfm target)
+function(mini_restrict_llama_to_lfm3 target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
     set(model_source "${source_dir}/llama-model.cpp")
-    set(lfm_sources)
-    foreach(model lfm-base lfm2 lfm2moe lfm3)
-        set(model_file "${source_dir}/models/${model}.cpp")
-        if(NOT model_file IN_LIST sources)
-            message(FATAL_ERROR "Review the LFM build when updating llama.cpp sources.")
-        endif()
-        list(APPEND lfm_sources "${model_file}")
-    endforeach()
 
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${model_source}")
     file(READ "${model_source}" model_code)
@@ -25,12 +17,10 @@ function(mini_restrict_llama_to_lfm target)
     string(SUBSTRING "${model_code}" 0 ${factory_start} before_factory)
     string(SUBSTRING "${model_code}" ${factory_end} -1 after_factory)
     set(factory [=[static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
-    switch (arch) {
-        case LLM_ARCH_LFM2:    return new llama_model_lfm2(params);
-        case LLM_ARCH_LFM2MOE: return new llama_model_lfm2moe(params);
-        case LLM_ARCH_LFM3:    return new llama_model_lfm3(params);
-        default: throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
+    if (arch != LLM_ARCH_LFM3) {
+        throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
     }
+    return new llama_model_lfm3(params);
 }
 ]=])
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-model-lfm3.cpp")
@@ -38,8 +28,7 @@ function(mini_restrict_llama_to_lfm target)
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
     list(REMOVE_ITEM sources "llama-model.cpp")
-    list(FILTER sources EXCLUDE REGEX "(^|/)models/")
-    list(APPEND sources "${generated_source}" ${lfm_sources})
+    list(APPEND sources "${generated_source}")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 

@@ -4,8 +4,8 @@ Building requires CMake 3.22 or later and C and C++ compilers. The default
 interactive interface also needs the wide-character ncurses development
 library. You can build offline once these tools are installed. CMake
 verifies and extracts the bundled llama.cpp core source archive, including
-its licenses, from `third_party/`. The archive retains the upstream
-`cmake/`, `ggml/`, `include/`, `src/` and `vendor/` directories.
+its licenses, from `third_party/`. The archive contains the shared llama.cpp
+loader and tokenizer, the LFM3 model implementation, and the GGML CPU backend.
 Build and launch commands are in the
 [root README](../README.md).
 
@@ -50,8 +50,7 @@ Set `MINI_MODEL` to select a different default.
 MINI_MODEL="/path/to/model.gguf" ./build/mini-inference
 ```
 
-The chat accepts LiquidAI text GGUFs with compatible LFM3, LFM2, or LFM2.5
-chat templates, including LFM2 MoE.
+The chat accepts LiquidAI LFM3 text GGUFs with a compatible chat template.
 
 When moving the build, keep `mini-inference` and `mini-inference-engine.so`
 in the same directory. The `mini-inference` target builds both files.

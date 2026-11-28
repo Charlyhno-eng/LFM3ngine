@@ -23,7 +23,7 @@
 #endif
 
 enum {
-    LFM2_PREFILL_BATCH = 64, LFM3_PREFILL_BATCH = 512, RECLAIM_PREFILL_TOKENS = 128,
+    LFM3_PREFILL_BATCH = 512, RECLAIM_PREFILL_TOKENS = 128,
     FRAME_SIZE = 32, SYSTEM_SIZE = 96, MAX_AUTO_THREADS = 4,
     THINK_LIMIT = 256,
     CHAT_SEQUENCE = 0, GENERATION_SEQUENCE = 1,
@@ -61,7 +61,6 @@ struct MiniEngine {
     int start_count;
     int turn_count;
     int end_count;
-    int answer_prefix;
     int pending_answer_count;
     int capacity;
     int position;
@@ -182,11 +181,11 @@ static bool supports_q8_cache(const struct llama_model *model)
 }
 #endif
 
-static bool init_chatml(MiniEngine *engine, bool lfm3)
+static bool init_chatml(MiniEngine *engine)
 {
     const char *chat = llama_model_chat_template(engine->model, NULL);
     if (!chat || !strstr(chat, "bos_token") || !strstr(chat, "<|im_start|>") ||
-        (lfm3 && !strstr(chat, "<think></think>"))) {
+        !strstr(chat, "<think></think>")) {
         return false;
     }
 
@@ -201,7 +200,7 @@ static bool init_chatml(MiniEngine *engine, bool lfm3)
     engine->start_count = llama_tokenize(vocab, start, sizeof(start) - 1,
                                          engine->start, FRAME_SIZE, false, true);
     engine->turn_count = llama_tokenize(vocab, turn, sizeof(turn) - 1,
-                                        engine->turn, FRAME_SIZE, false, true);
+                                        engine->turn, FRAME_SIZE - 2, false, true);
     engine->end_count = llama_tokenize(vocab, end, sizeof(end) - 1,
                                        engine->end, FRAME_SIZE, false, true);
     if (engine->system[0] == LLAMA_TOKEN_NULL || engine->system_count <= 0 ||
@@ -211,12 +210,11 @@ static bool init_chatml(MiniEngine *engine, bool lfm3)
     }
     if (llama_tokenize(vocab, "<think>", 7, &engine->think_start, 1, false, true) != 1 ||
         llama_tokenize(vocab, "</think>", 8, &engine->think_end, 1, false, true) != 1) {
-        engine->think_start = engine->think_end = LLAMA_TOKEN_NULL;
-        if (lfm3) {
-            return false;
-        }
+        return false;
     }
-    engine->answer_prefix = lfm3 ? 2 : 0;
+    // LFM3's empty reasoning block belongs to the prompt for the first sample.
+    engine->turn[engine->turn_count++] = engine->think_start;
+    engine->turn[engine->turn_count++] = engine->think_end;
     ++engine->system_count;
     return true;
 }
@@ -243,13 +241,9 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
         goto failed;
     }
 
-    char arch[32] = {0};
-    llama_model_meta_val_str(engine->model, "general.architecture", arch, sizeof(arch));
     engine->vocab = llama_model_get_vocab(engine->model);
-    const bool lfm3 = strcmp(arch, "lfm3") == 0;
-    *error = "A Liquid AI LFM text GGUF with a compatible chat template is required.";
-    if ((!lfm3 && strcmp(arch, "lfm2") && strcmp(arch, "lfm2moe")) ||
-        !init_chatml(engine, lfm3)) {
+    *error = "A Liquid AI LFM3 GGUF with a compatible chat template is required.";
+    if (!init_chatml(engine)) {
         goto failed;
     }
 
@@ -257,7 +251,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     struct llama_context_params context = llama_context_default_params();
     context.n_ctx = (uint32_t)options->context;
     // Larger prompt batches amortize weight reads across more LFM3 tokens.
-    context.n_batch = lfm3 ? LFM3_PREFILL_BATCH : LFM2_PREFILL_BATCH;
+    context.n_batch = LFM3_PREFILL_BATCH;
     context.n_ubatch = context.n_batch;
     // Share the prompt between the chat and its temporary generation sequence.
     context.n_seq_max = 2;
@@ -270,7 +264,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
 #ifdef MINI_CPU_Q8_ATTENTION
     // Select the format once per conversation context. The default 4K budget
     // keeps F16, including short conversations.
-    if (lfm3 && options->context >= 8192 && threads == 4 &&
+    if (options->context >= 8192 && threads == 4 &&
         mini_cpu_supports_q8_attention() && supports_q8_cache(engine->model)
     ) {
         struct llama_context_params quantized = context;
@@ -443,8 +437,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
 
     const int user_start = engine->system_count;
     const int question_start = user_start + engine->start_count;
-    const int room = engine->capacity - question_start - engine->turn_count -
-                     engine->answer_prefix - engine->end_count;
+    const int room = engine->capacity - question_start - engine->turn_count - engine->end_count;
     if (room <= 0) {
         return result;
     }
@@ -454,7 +447,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     if (question_count <= 0) {
         return result;
     }
-    const int turn_count = engine->start_count + question_count + engine->turn_count + engine->answer_prefix;
+    const int turn_count = engine->start_count + question_count + engine->turn_count;
     const int previous_answer = engine->pending_answer_count + engine->end_count;
     const int reply_budget = engine->capacity / 8 < engine->max_tokens ?
         engine->capacity / 8 : engine->max_tokens;
@@ -482,11 +475,6 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     const int turn_start = prefix_count + engine->start_count + question_count;
     memcpy(prompt + turn_start, engine->turn, sizeof(*prompt) * (size_t)engine->turn_count);
     const int prompt_count = prefix_count + turn_count;
-    // LFM3's empty reasoning block belongs to the prompt for the first sample.
-    if (engine->answer_prefix) {
-        prompt[prompt_count - 2] = engine->think_start;
-        prompt[prompt_count - 1] = engine->think_end;
-    }
     const enum PrefillStatus prefill = commit(engine, prompt, prompt_count, cancel);
     if (prefill == PREFILL_FAILED) {
         goto decoding_failed;

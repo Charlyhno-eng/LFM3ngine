@@ -7,32 +7,39 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# Bundle the backend without requiring a system installation of llama.cpp.
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries")
-set(LLAMA_BUILD_COMMON OFF CACHE BOOL "Build llama.cpp helpers")
-set(LLAMA_BUILD_TESTS OFF CACHE BOOL "Build llama.cpp tests")
-set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "Build llama.cpp examples")
-set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "Build llama.cpp tools")
-set(LLAMA_BUILD_SERVER OFF CACHE BOOL "Build llama.cpp server")
-set(LLAMA_BUILD_APP OFF CACHE BOOL "Build llama.cpp app")
-set(LLAMA_BUILD_MTMD OFF CACHE BOOL "Build llama.cpp multimodal tools")
-set(GGML_BLAS OFF CACHE BOOL "Build the BLAS backend")
-set(GGML_METAL OFF CACHE BOOL "Build the Metal backend")
-set(GGML_OPENMP OFF)
+# Leave unused llama.cpp entry points out of the Release binaries.
+add_compile_options(
+    $<$<CONFIG:Release>:-ffunction-sections>
+    $<$<CONFIG:Release>:-fdata-sections>)
+add_link_options($<$<CONFIG:Release>:LINKER:--gc-sections>)
 
-# Build the bundled dependencies from local source archives.
+# Build only the local llama.cpp library and its built-in CPU backend.
+set(BUILD_SHARED_LIBS OFF)
+set(LLAMA_USE_SYSTEM_GGML OFF)
+set(LLAMA_BUILD_COMMON OFF)
+set(LLAMA_BUILD_APP OFF)
+set(LLAMA_BUILD_MTMD OFF)
+set(GGML_CPU ON)
+set(GGML_BACKEND_DL OFF)
+set(GGML_CPU_ALL_VARIANTS OFF)
+set(GGML_CCACHE OFF)
+set(GGML_CPU_KLEIDIAI OFF)
+set(GGML_OPENMP OFF)
+set(GGML_OPENMP_FETCH OFF)
+
+# Extract the pinned source archive from this checkout.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 include(FetchContent)
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 FetchContent_Declare(llama_cpp
-    URL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp-b11960-core.tar.gz"
-    URL_HASH SHA256=20b2bc42ff072b79fb5b160bb3b738dfb3556b402cff6b5de187162b665a0f01
+    URL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp-b11960-lfm3-cpu.tar.gz"
+    URL_HASH SHA256=906a660cdab25906faded86f086a28e9c69d170c26e06e82ccc954c777e90795
 )
 FetchContent_MakeAvailable(llama_cpp)
 include(cmake/Lfm3Backend.cmake)
-mini_restrict_llama_to_lfm(llama)
+mini_restrict_llama_to_lfm3(llama)
 mini_compact_llama_bpe(llama)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT GGML_CPU_HBM)
     mini_allocate_cpu_buffers_on_demand(ggml-base)
@@ -40,19 +47,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT GGML_CPU_HBM)
     target_sources(llama PRIVATE src/backend/lfm_graph_scratch.cpp)
     set(mini_mapped_cpu_buffers ON)
 endif()
-if(TARGET ggml-cpu AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     mini_tune_llama_cpu(ggml-cpu)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         mini_tune_x86_k_quants(ggml-cpu)
     endif()
-    if(NOT GGML_BACKEND_DL)
-        mini_tune_llama_attention(ggml-cpu)
-        set(mini_q8_attention ON)
-    endif()
+    mini_tune_llama_attention(ggml-cpu)
+    set(mini_q8_attention ON)
 endif()
 
-set(mini_engine_sources src/engine.c src/backend/lfm_chat_sampler.c)
-add_library(mini-engine STATIC ${mini_engine_sources})
+add_library(mini-engine STATIC src/engine.c src/backend/lfm_chat_sampler.c)
 target_include_directories(mini-engine PUBLIC src)
 target_compile_features(mini-engine PUBLIC c_std_11)
 target_compile_options(mini-engine PRIVATE -Wall -Wextra -Wpedantic)

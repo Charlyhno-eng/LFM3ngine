@@ -21,6 +21,7 @@
 - [CPU projection scheduling and block unrolling](optimization/lfm3-cpu-projections-2026-11-27.md)
 - [Speculative decoding on CPU](optimization/lfm3-cpu-speculation.md)
 - [Source archive cleanup and decode checks](optimization/lfm3-source-cleanup.md)
+- [LFM3-only CPU build and binary size](optimization/lfm3-minimal-cpu-build.md)
 - [VNNI integer accumulation for CPU projections](optimization/lfm3-vnni-accumulation-2026-11-27.md)
 - [Wavefront-inspired CPU block decoding](optimization/lfm3-wavefront-cpu-2026-11-28.md)
 - [CPU throughput reference and architecture experiments](optimization/reference-cpu-2026-11-27.md)
