@@ -9,7 +9,7 @@
 enum {
     MINI_OUTPUT_WIDTH = 2048,
     MINI_OUTPUT_THREADS = 4,
-    MINI_OUTPUT_GROUP = 64,
+    MINI_OUTPUT_GROUP = QK_K,
     MINI_OUTPUT_GROUPS = MINI_OUTPUT_WIDTH / MINI_OUTPUT_GROUP,
     MINI_OUTPUT_SHORTLIST = 512,
 };
@@ -56,10 +56,10 @@ static void mini_output_quantize_block(const float * input, struct mini_output_b
     const __m512 zero = _mm512_setzero_ps();
     const __m512 one = _mm512_set1_ps(1.0f);
     const __m512 three = _mm512_set1_ps(3.0f);
-    __m512 magnitudes[4];
-    __mmask16 positive[4];
+    __m512 magnitudes[MINI_OUTPUT_GROUP / 16];
+    __mmask16 positive[MINI_OUTPUT_GROUP / 16];
     __m512 total = zero;
-    for (int lane = 0; lane < 4; ++lane) {
+    for (int lane = 0; lane < MINI_OUTPUT_GROUP / 16; ++lane) {
         const __m512 values = _mm512_loadu_ps(input + 16 * lane);
         positive[lane] = _mm512_cmp_ps_mask(values, zero, _CMP_GE_OQ);
         magnitudes[lane] = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(values), abs_bits));
@@ -72,7 +72,7 @@ static void mini_output_quantize_block(const float * input, struct mini_output_b
         const __m512 threshold = _mm512_set1_ps(2.0f * scale);
         __m512 products = zero;
         int outer_count = 0;
-        for (int lane = 0; lane < 4; ++lane) {
+        for (int lane = 0; lane < MINI_OUTPUT_GROUP / 16; ++lane) {
             const __mmask16 outer = _mm512_cmp_ps_mask(magnitudes[lane], threshold, _CMP_GT_OQ);
             const __m512 levels = _mm512_mask_blend_ps(outer, one, three);
             products = _mm512_fmadd_ps(magnitudes[lane], levels, products);
@@ -83,16 +83,19 @@ static void mini_output_quantize_block(const float * input, struct mini_output_b
     }
 
     const __m512 threshold = _mm512_set1_ps(2.0f * scale);
-    __m128i packed = _mm_setzero_si128();
-    for (int lane = 0; lane < 4; ++lane) {
-        const __mmask16 outer = _mm512_cmp_ps_mask(magnitudes[lane], threshold, _CMP_GT_OQ);
-        const __mmask16 low_bit = (__mmask16) ~(positive[lane] ^ outer);
-        const __m128i high_codes = _mm_maskz_set1_epi8(positive[lane], 2);
-        const __m128i low_codes = _mm_maskz_set1_epi8(low_bit, 1);
-        const __m128i codes = _mm_or_si128(high_codes, low_codes);
-        packed = _mm_or_si128(packed, _mm_slli_epi16(codes, 2 * lane));
+    for (int group = 0; group < MINI_OUTPUT_GROUP / 64; ++group) {
+        __m128i packed = _mm_setzero_si128();
+        for (int plane = 0; plane < 4; ++plane) {
+            const int lane = 4 * group + plane;
+            const __mmask16 outer = _mm512_cmp_ps_mask(magnitudes[lane], threshold, _CMP_GT_OQ);
+            const __mmask16 low_bit = (__mmask16) ~(positive[lane] ^ outer);
+            const __m128i high_codes = _mm_maskz_set1_epi8(positive[lane], 2);
+            const __m128i low_codes = _mm_maskz_set1_epi8(low_bit, 1);
+            const __m128i codes = _mm_or_si128(high_codes, low_codes);
+            packed = _mm_or_si128(packed, _mm_slli_epi16(codes, 2 * plane));
+        }
+        _mm_storeu_si128((__m128i *) (block->codes + 16 * group), packed);
     }
-    _mm_storeu_si128((__m128i *) block->codes, packed);
     block->scale = GGML_CPU_FP32_TO_FP16(scale);
 }
 
@@ -111,32 +114,53 @@ static void mini_output_quantize_rows(struct mini_fast_output * output, int star
     }
 }
 
+static void mini_output_prepare_activation(__m128i * correction, const block_q8_K * activation) {
+    for (int sub = 0; sub < MINI_OUTPUT_GROUPS; ++sub) {
+        const __m128i sums01 = _mm_loadu_si128((const __m128i *) activation[sub].bsums);
+        const __m128i sums23 = _mm_loadu_si128((const __m128i *) (activation[sub].bsums + 8));
+        const __m128i pairs = _mm_add_epi16(sums01, sums23);
+        const __m128i sums = _mm_add_epi16(pairs, _mm_srli_si128(pairs, 8));
+        correction[sub] = _mm_mullo_epi32(_mm_cvtepi16_epi32(sums), _mm_set1_epi32(-3));
+    }
+}
+
+static inline __m512i mini_output_unpack_codes(const uint8_t * codes) {
+    const __m512i packed = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) codes));
+    // Expand four groups of 16 weights into bytes, multiplying each code by two.
+#if defined(__GFNI__)
+    const __m512i unpack = _mm512_setr_epi64(
+        0x0001020000000000, 0x0001020000000000, 0x0004080000000000, 0x0004080000000000,
+        0x0010200000000000, 0x0010200000000000, 0x0040800000000000, 0x0040800000000000);
+    return _mm512_gf2p8affine_epi64_epi8(packed, unpack, 0);
+#else
+    const __m512i by2 = _mm512_mask_srli_epi16(packed, 0xff00ff00, packed, 2);
+    const __m512i shifted = _mm512_mask_srli_epi16(by2, 0xffff0000, by2, 4);
+    return _mm512_slli_epi16(_mm512_and_si512(shifted, _mm512_set1_epi8(3)), 1);
+#endif
+}
+
 static inline float mini_output_approximate_dot(
-        const struct mini_output_block * weights, const block_q8_K * activations) {
-    const __m512i mask = _mm512_set1_epi8(3);
+        const struct mini_output_block * weights, const block_q8_K * activations,
+        const __m128i * correction) {
     __m128 total = _mm_setzero_ps();
-    for (int sub = 0; sub < MINI_OUTPUT_WIDTH / QK_K; ++sub) {
-        const block_q8_K * activation = activations + sub;
-        __m128 groups[4];
-        for (int group = 0; group < 4; ++group) {
-            const struct mini_output_block * block = weights + sub * 4 + group;
-            const __m512i packed = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) block->codes));
-            // Each 128-bit lane extracts the codes for 16 consecutive weights.
-            const __m512i by2 = _mm512_mask_srli_epi16(packed, 0xff00ff00, packed, 2);
-            const __m512i shifted = _mm512_mask_srli_epi16(by2, 0xffff0000, by2, 4);
-            const __m512i codes = _mm512_and_si512(shifted, mask);
-            const __m512i values = _mm512_loadu_si512(activation->qs + MINI_OUTPUT_GROUP * group);
-            const __m512i dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), codes, values);
-            const __m128i low = _mm_add_epi32(_mm512_castsi512_si128(dots), _mm512_extracti32x4_epi32(dots, 1));
-            const __m128i high = _mm_add_epi32(_mm512_extracti32x4_epi32(dots, 2), _mm512_extracti32x4_epi32(dots, 3));
-            const __m128i sums = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *) (activation->bsums + 4 * group)));
-            // Convert unsigned codes into the levels 2 * code - 3.
-            const __m128i dot = _mm_sub_epi32(_mm_slli_epi32(_mm_add_epi32(low, high), 1),
-                                             _mm_mullo_epi32(sums, _mm_set1_epi32(3)));
-            groups[group] = _mm_mul_ps(_mm_cvtepi32_ps(dot), _mm_set1_ps(GGML_CPU_FP16_TO_FP32(block->scale)));
-        }
-        const __m128 sum = _mm_add_ps(_mm_add_ps(groups[0], groups[1]), _mm_add_ps(groups[2], groups[3]));
-        total = _mm_fmadd_ps(sum, _mm_set1_ps(activation->d), total);
+    for (int sub = 0; sub < MINI_OUTPUT_GROUPS; ++sub) {
+        const uint8_t * codes = weights[sub].codes;
+        const int8_t * values = activations[sub].qs;
+        // VNNI multiplies unsigned codes by signed activations. This seed
+        // subtracts 3 * sum(activation) to recover the signed levels.
+        __m512i first = _mm512_zextsi128_si512(correction[sub]);
+        __m512i second = _mm512_setzero_si512();
+        first = _mm512_dpbusd_epi32(first, mini_output_unpack_codes(codes), _mm512_loadu_si512(values));
+        second = _mm512_dpbusd_epi32(second, mini_output_unpack_codes(codes + 16), _mm512_loadu_si512(values + 64));
+        first = _mm512_dpbusd_epi32(first, mini_output_unpack_codes(codes + 32), _mm512_loadu_si512(values + 128));
+        second = _mm512_dpbusd_epi32(second, mini_output_unpack_codes(codes + 48), _mm512_loadu_si512(values + 192));
+        // Apply one scale per Q8_K block, after summing all four integer products.
+        const __m512i sum = _mm512_add_epi32(first, second);
+        const __m128i low = _mm_add_epi32(_mm512_castsi512_si128(sum), _mm512_extracti32x4_epi32(sum, 1));
+        const __m128i high = _mm_add_epi32(_mm512_extracti32x4_epi32(sum, 2), _mm512_extracti32x4_epi32(sum, 3));
+        const __m128 dot = _mm_cvtepi32_ps(_mm_add_epi32(low, high));
+        const __m128 weighted = _mm_mul_ps(dot, _mm_set1_ps(GGML_CPU_FP16_TO_FP32(weights[sub].scale)));
+        total = _mm_fmadd_ps(weighted, _mm_set1_ps(activations[sub].d), total);
     }
     const __m128 halves = _mm_add_ps(total, _mm_movehl_ps(total, total));
     return _mm_cvtss_f32(_mm_add_ss(halves, _mm_shuffle_ps(halves, halves, 0x55)));
@@ -207,18 +231,21 @@ static bool mini_compute_fast_output(const struct ggml_compute_params * params, 
         return false;
     }
 
+    __m128i correction[MINI_OUTPUT_GROUPS];
+    mini_output_prepare_activation(correction, activation);
     struct mini_output_candidate heap[MINI_OUTPUT_SHORTLIST];
     for (int i = 0; i < MINI_OUTPUT_SHORTLIST; ++i) {
         const int row = start + i;
         heap[i] = (struct mini_output_candidate) {
-            mini_output_approximate_dot(output->weights + row * MINI_OUTPUT_GROUPS, activation), row,
+            mini_output_approximate_dot(output->weights + row * MINI_OUTPUT_GROUPS, activation, correction), row,
         };
     }
     for (int i = MINI_OUTPUT_SHORTLIST / 2 - 1; i >= 0; --i) {
         mini_output_sift(heap, i);
     }
     for (int row = start + MINI_OUTPUT_SHORTLIST; row < end; ++row) {
-        const float score = mini_output_approximate_dot(output->weights + row * MINI_OUTPUT_GROUPS, activation);
+        const float score = mini_output_approximate_dot(output->weights + row * MINI_OUTPUT_GROUPS,
+                                                        activation, correction);
         if (score > heap[0].score) {
             heap[0] = (struct mini_output_candidate) { score, row };
             mini_output_sift(heap, 0);

@@ -1,5 +1,9 @@
 # Projection de sortie rapide pour LFM3 sur CPU
 
+Ce rapport décrit la première version, avec un facteur d’échelle pour
+64 poids. Le moteur actuel regroupe les poids par blocs de 256.
+[Mesures de la version actuelle](lfm3-output-blocks-2026-11-29.md)
+
 LFM3 classe 128 000 tokens à chaque étape de génération. La matrice Q6_K
 qui attribue ces scores pèse 215 040 000 octets dans le GGUF testé. Le
 moteur construit en mémoire une représentation à 2 bits de cette

@@ -21,6 +21,7 @@
 - [Comparatif OpenSet sur le moteur LFM3 actuel](optimization/lfm3-openset-comparison-2026-11-29.md)
 - [Décodage spéculatif DSpark sur LFM3 en CPU](optimization/lfm3-dspark-cpu-2026-11-29.md)
 - [Tri du vocabulaire à 2 bits pour accélérer LFM3](optimization/lfm3-fast-output-2026-11-29.md)
+- [Blocs de 256 poids pour réduire le coût de la projection de sortie LFM3](optimization/lfm3-output-blocks-2026-11-29.md)
 - [Comparatif OpenSet et PrismML sur Bonsaï 2.5 27B](optimization/bonsai-2.5-openset-cpu-2026-11-29.md)
 - [Direct CPU projection loops](optimization/lfm3-direct-cpu-projections-2026-11-27.md)
 - [Weight prefetch and SIMD scale unpacking](optimization/lfm3-cpu-prefetch-2026-11-27.md)
