@@ -97,6 +97,17 @@ conversation. Short requests in that mode also use Q8_0. The
 If CMake reports that the project has moved, configure a fresh build
 directory with `-B`. The cache stores absolute paths.
 
+## Automatic generation acceleration
+
+Mini Inference automatically uses an approximate vocabulary shortlist
+with a GCC x86-64 build supporting AVX-512BW, AVX-512VL and VNNI, four CPU
+threads and a compatible LFM3 1.7B Q4_K_M GGUF. The engine creates a
+70 MiB index on first use. It calculates original Q6_K scores for up to
+2,048 shortlisted tokens and any end-of-generation tokens. The shortlist
+can omit tokens and change replies. The engine uses the full vocabulary
+when the acceleration is unavailable.
+[CPU benchmark results](optimization/lfm3-fast-output-2026-11-29.md)
+
 ## Benchmark
 
 Use the separate benchmark with LFM3 1.7B Q4_K_M and an ordinary prompt.

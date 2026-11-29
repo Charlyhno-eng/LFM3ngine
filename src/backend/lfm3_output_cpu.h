@@ -1,0 +1,250 @@
+#pragma once
+
+#include "lfm3_output.h"
+
+#if MINI_X86_K_ROWS && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+#define MINI_FAST_OUTPUT_KERNEL 1
+#include "ggml-quants.h"
+
+enum {
+    MINI_OUTPUT_WIDTH = 2048,
+    MINI_OUTPUT_THREADS = 4,
+    MINI_OUTPUT_GROUP = 64,
+    MINI_OUTPUT_GROUPS = MINI_OUTPUT_WIDTH / MINI_OUTPUT_GROUP,
+    MINI_OUTPUT_SHORTLIST = 512,
+};
+
+struct mini_output_block {
+    uint8_t codes[MINI_OUTPUT_GROUP / 4];
+    ggml_fp16_t scale;
+};
+
+struct mini_fast_output {
+    const struct ggml_tensor * source;
+    struct mini_output_block * weights;
+    int32_t eog[MINI_OUTPUT_MAX_EOG];
+    size_t eog_count;
+};
+
+struct mini_output_candidate {
+    float score;
+    int row;
+};
+
+void mini_enable_fast_output(struct ggml_threadpool * pool, const int32_t * eog, size_t count) {
+    if (pool->fast_output || count > MINI_OUTPUT_MAX_EOG) {
+        return;
+    }
+    struct mini_fast_output * output = calloc(1, sizeof(*output));
+    if (!output) {
+        return;
+    }
+    memcpy(output->eog, eog, count * sizeof(*eog));
+    output->eog_count = count;
+    pool->fast_output = output;
+}
+
+static void mini_free_fast_output(struct mini_fast_output * output) {
+    if (output) {
+        free(output->weights);
+        free(output);
+    }
+}
+
+static void mini_output_quantize_block(const float * input, struct mini_output_block * block) {
+    const __m512i abs_bits = _mm512_set1_epi32(INT32_MAX);
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 three = _mm512_set1_ps(3.0f);
+    __m512 magnitudes[4];
+    __mmask16 positive[4];
+    __m512 total = zero;
+    for (int lane = 0; lane < 4; ++lane) {
+        const __m512 values = _mm512_loadu_ps(input + 16 * lane);
+        positive[lane] = _mm512_cmp_ps_mask(values, zero, _CMP_GE_OQ);
+        magnitudes[lane] = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(values), abs_bits));
+        total = _mm512_add_ps(total, magnitudes[lane]);
+    }
+
+    // Alternate rounding to {-3, -1, 1, 3} and fitting the least-squares scale.
+    float scale = fmaxf(_mm512_reduce_add_ps(total) * (0.58f / MINI_OUTPUT_GROUP), 1e-10f);
+    for (int iteration = 0; iteration < 4; ++iteration) {
+        const __m512 threshold = _mm512_set1_ps(2.0f * scale);
+        __m512 products = zero;
+        int outer_count = 0;
+        for (int lane = 0; lane < 4; ++lane) {
+            const __mmask16 outer = _mm512_cmp_ps_mask(magnitudes[lane], threshold, _CMP_GT_OQ);
+            const __m512 levels = _mm512_mask_blend_ps(outer, one, three);
+            products = _mm512_fmadd_ps(magnitudes[lane], levels, products);
+            outer_count += __builtin_popcount((unsigned) outer);
+        }
+        const float squares = (float) (MINI_OUTPUT_GROUP + 8 * outer_count);
+        scale = fmaxf(_mm512_reduce_add_ps(products) / squares, 1e-10f);
+    }
+
+    const __m512 threshold = _mm512_set1_ps(2.0f * scale);
+    __m128i packed = _mm_setzero_si128();
+    for (int lane = 0; lane < 4; ++lane) {
+        const __mmask16 outer = _mm512_cmp_ps_mask(magnitudes[lane], threshold, _CMP_GT_OQ);
+        const __mmask16 low_bit = (__mmask16) ~(positive[lane] ^ outer);
+        const __m128i high_codes = _mm_maskz_set1_epi8(positive[lane], 2);
+        const __m128i low_codes = _mm_maskz_set1_epi8(low_bit, 1);
+        const __m128i codes = _mm_or_si128(high_codes, low_codes);
+        packed = _mm_or_si128(packed, _mm_slli_epi16(codes, 2 * lane));
+    }
+    _mm_storeu_si128((__m128i *) block->codes, packed);
+    block->scale = GGML_CPU_FP32_TO_FP16(scale);
+}
+
+static void mini_output_quantize_rows(struct mini_fast_output * output, int start, int end) {
+    const struct ggml_tensor * source = output->source;
+    for (int row = start; row < end; ++row) {
+        float unquantized[MINI_OUTPUT_WIDTH];
+        const char * data = (const char *) source->data + row * source->nb[1];
+        dequantize_row_q6_K((const block_q6_K *) data, unquantized, MINI_OUTPUT_WIDTH);
+
+        for (int group = 0; group < MINI_OUTPUT_GROUPS; ++group) {
+            const float * input = unquantized + group * MINI_OUTPUT_GROUP;
+            struct mini_output_block * block = output->weights + row * MINI_OUTPUT_GROUPS + group;
+            mini_output_quantize_block(input, block);
+        }
+    }
+}
+
+static inline float mini_output_approximate_dot(
+        const struct mini_output_block * weights, const block_q8_K * activations) {
+    const __m512i mask = _mm512_set1_epi8(3);
+    __m128 total = _mm_setzero_ps();
+    for (int sub = 0; sub < MINI_OUTPUT_WIDTH / QK_K; ++sub) {
+        const block_q8_K * activation = activations + sub;
+        __m128 groups[4];
+        for (int group = 0; group < 4; ++group) {
+            const struct mini_output_block * block = weights + sub * 4 + group;
+            const __m512i packed = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) block->codes));
+            // Each 128-bit lane extracts the codes for 16 consecutive weights.
+            const __m512i by2 = _mm512_mask_srli_epi16(packed, 0xff00ff00, packed, 2);
+            const __m512i shifted = _mm512_mask_srli_epi16(by2, 0xffff0000, by2, 4);
+            const __m512i codes = _mm512_and_si512(shifted, mask);
+            const __m512i values = _mm512_loadu_si512(activation->qs + MINI_OUTPUT_GROUP * group);
+            const __m512i dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), codes, values);
+            const __m128i low = _mm_add_epi32(_mm512_castsi512_si128(dots), _mm512_extracti32x4_epi32(dots, 1));
+            const __m128i high = _mm_add_epi32(_mm512_extracti32x4_epi32(dots, 2), _mm512_extracti32x4_epi32(dots, 3));
+            const __m128i sums = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *) (activation->bsums + 4 * group)));
+            // Convert unsigned codes into the levels 2 * code - 3.
+            const __m128i dot = _mm_sub_epi32(_mm_slli_epi32(_mm_add_epi32(low, high), 1),
+                                             _mm_mullo_epi32(sums, _mm_set1_epi32(3)));
+            groups[group] = _mm_mul_ps(_mm_cvtepi32_ps(dot), _mm_set1_ps(GGML_CPU_FP16_TO_FP32(block->scale)));
+        }
+        const __m128 sum = _mm_add_ps(_mm_add_ps(groups[0], groups[1]), _mm_add_ps(groups[2], groups[3]));
+        total = _mm_fmadd_ps(sum, _mm_set1_ps(activation->d), total);
+    }
+    const __m128 halves = _mm_add_ps(total, _mm_movehl_ps(total, total));
+    return _mm_cvtss_f32(_mm_add_ss(halves, _mm_shuffle_ps(halves, halves, 0x55)));
+}
+
+static void mini_output_sift(struct mini_output_candidate * heap, int root) {
+    const struct mini_output_candidate entry = heap[root];
+    for (int child = root * 2 + 1; child < MINI_OUTPUT_SHORTLIST; child = root * 2 + 1) {
+        if (child + 1 < MINI_OUTPUT_SHORTLIST && heap[child + 1].score < heap[child].score) {
+            ++child;
+        }
+        if (entry.score <= heap[child].score) {
+            break;
+        }
+        heap[root] = heap[child];
+        root = child;
+    }
+    heap[root] = entry;
+}
+
+static void mini_output_score_row(const struct ggml_tensor * weights, const block_q8_K * activation,
+                                  float * logits, int row) {
+    const char * data = (const char *) weights->data + row * weights->nb[1];
+    mini_q6_k_rows(MINI_OUTPUT_WIDTH, logits + row, data, activation, weights->nb[1], 1, 0);
+}
+
+static bool mini_compute_fast_output(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    struct mini_fast_output * output = params->threadpool->fast_output;
+    if (!output || params->use_ref || params->nth != MINI_OUTPUT_THREADS) {
+        return false;
+    }
+    const struct ggml_tensor * weights = dst->src[0];
+    const struct ggml_tensor * input = dst->src[1];
+    if (weights->type != GGML_TYPE_Q6_K || weights->ne[0] != MINI_OUTPUT_WIDTH ||
+        weights->ne[1] != MINI_OUTPUT_VOCAB || !ggml_is_matrix(weights) ||
+        !ggml_is_contiguous(weights) || input->type != GGML_TYPE_F32 || !ggml_is_vector(input) ||
+        !ggml_is_vector(dst) || strcmp(dst->name, "result_output") != 0) {
+        return false;
+    }
+    const block_q8_K * activation = params->wdata;
+    bool nonzero = false;
+    for (int i = 0; i < MINI_OUTPUT_WIDTH / QK_K; ++i) {
+        if (!isfinite(activation[i].d)) {
+            return false;
+        }
+        nonzero |= activation[i].d != 0.0f;
+    }
+    if (!nonzero) {
+        return false;
+    }
+
+    const int rows = MINI_OUTPUT_VOCAB / MINI_OUTPUT_THREADS;
+    const int start = params->ith * rows;
+    const int end = start + rows;
+    if (!output->source) {
+        // All workers must observe the uninitialized state before publishing it.
+        ggml_barrier(params->threadpool);
+        if (params->ith == 0) {
+            output->weights = malloc(MINI_OUTPUT_VOCAB * MINI_OUTPUT_GROUPS * sizeof(*output->weights));
+            output->source = weights;
+        }
+        ggml_barrier(params->threadpool);
+        if (output->weights) {
+            mini_output_quantize_rows(output, start, end);
+        }
+    }
+    if (output->source != weights || !output->weights) {
+        return false;
+    }
+
+    struct mini_output_candidate heap[MINI_OUTPUT_SHORTLIST];
+    for (int i = 0; i < MINI_OUTPUT_SHORTLIST; ++i) {
+        const int row = start + i;
+        heap[i] = (struct mini_output_candidate) {
+            mini_output_approximate_dot(output->weights + row * MINI_OUTPUT_GROUPS, activation), row,
+        };
+    }
+    for (int i = MINI_OUTPUT_SHORTLIST / 2 - 1; i >= 0; --i) {
+        mini_output_sift(heap, i);
+    }
+    for (int row = start + MINI_OUTPUT_SHORTLIST; row < end; ++row) {
+        const float score = mini_output_approximate_dot(output->weights + row * MINI_OUTPUT_GROUPS, activation);
+        if (score > heap[0].score) {
+            heap[0] = (struct mini_output_candidate) { score, row };
+            mini_output_sift(heap, 0);
+        }
+    }
+
+    float * logits = dst->data;
+    for (int row = start; row < end; ++row) {
+        logits[row] = -INFINITY;
+    }
+    for (int i = 0; i < MINI_OUTPUT_SHORTLIST; ++i) {
+        mini_output_score_row(weights, activation, logits, heap[i].row);
+    }
+    for (size_t i = 0; i < output->eog_count; ++i) {
+        const int row = output->eog[i];
+        if (row >= start && row < end && logits[row] == -INFINITY) {
+            mini_output_score_row(weights, activation, logits, row);
+        }
+    }
+    return true;
+}
+#else
+#define MINI_FAST_OUTPUT_KERNEL 0
+void mini_enable_fast_output(struct ggml_threadpool * pool, const int32_t * eog, size_t count) {
+    (void) pool;
+    (void) eog;
+    (void) count;
+}
+#endif

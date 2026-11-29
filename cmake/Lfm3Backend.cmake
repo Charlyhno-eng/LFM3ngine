@@ -315,6 +315,37 @@ function(mini_tune_llama_cpu target)
     string(REPLACE "${stock_schedule}"
         "if ((nr1 == 1 && nth <= 4) || nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {"
         cpu_code "${cpu_code}")
+
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        set(pool_member "struct ggml_threadpool {\n")
+        set(pool_init "        threadpool->n_barrier_passed = 0;\n")
+        set(pool_free "    ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));")
+        set(matmul "void ggml_compute_forward_mul_mat(\n")
+        set(quantized "    ggml_barrier(params->threadpool);\n\n#if GGML_USE_LLAMAFILE")
+        foreach(anchor pool_member pool_init pool_free matmul quantized)
+            string(FIND "${cpu_code}" "${${anchor}}" offset)
+            string(FIND "${cpu_code}" "${${anchor}}" last REVERSE)
+            if(offset EQUAL -1 OR NOT offset EQUAL last)
+                message(FATAL_ERROR "Review the LFM3 output projection when updating llama.cpp.")
+            endif()
+        endforeach()
+        string(REPLACE "${pool_member}" "${pool_member}    struct mini_fast_output * fast_output;\n" cpu_code "${cpu_code}")
+        string(REPLACE "${pool_init}" "${pool_init}        threadpool->fast_output = NULL;\n" cpu_code "${cpu_code}")
+        string(REPLACE "${pool_free}"
+            "#if MINI_FAST_OUTPUT_KERNEL\n    mini_free_fast_output(threadpool->fast_output);\n#endif\n${pool_free}"
+            cpu_code "${cpu_code}")
+        string(REPLACE "${matmul}" "#include \"lfm3_output_cpu.h\"\n\n${matmul}" cpu_code "${cpu_code}")
+        set(fast_projection [=[    ggml_barrier(params->threadpool);
+
+#if MINI_FAST_OUTPUT_KERNEL
+    if (mini_compute_fast_output(params, dst)) {
+        return;
+    }
+#endif
+
+#if GGML_USE_LLAMAFILE]=])
+        string(REPLACE "${quantized}" "${fast_projection}" cpu_code "${cpu_code}")
+    endif()
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-lfm3.c")
     file(CONFIGURE OUTPUT "${generated_source}" CONTENT
         "#include \"lfm3_matvec.h\"\n${cpu_code}" @ONLY)

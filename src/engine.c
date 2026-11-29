@@ -5,6 +5,9 @@
 #endif
 #include "engine.h"
 #include "backend/lfm_chat_sampler.h"
+#ifdef MINI_CPU_FAST_OUTPUT
+#include "backend/lfm3_output.h"
+#endif
 
 #include <ggml-cpu.h>
 #include <llama.h>
@@ -164,20 +167,28 @@ static bool continue_loading(float progress, void *data)
     return !atomic_load_explicit((atomic_bool *)data, memory_order_relaxed);
 }
 
+#if defined(MINI_CPU_Q8_ATTENTION) || defined(MINI_CPU_FAST_OUTPUT)
+static bool is_lfm3_q4_k_m(const struct llama_model *model)
+{
+    char file_type[8];
+    return llama_model_n_layer(model) == 24 && llama_model_n_embd(model) == 2048 &&
+           llama_model_meta_val_str(model, "general.file_type", file_type, sizeof(file_type)) >= 0 &&
+           strtol(file_type, NULL, 10) == LLAMA_FTYPE_MOSTLY_Q4_K_M;
+}
+#endif
+
 #ifdef MINI_CPU_Q8_ATTENTION
 bool mini_cpu_supports_q8_attention(void);
 
 static bool supports_q8_cache(const struct llama_model *model)
 {
-    char key_length[8], value_length[8], file_type[8];
-    if (llama_model_n_layer(model) != 24 || llama_model_n_embd(model) != 2048 ||
+    char key_length[8], value_length[8];
+    if (!is_lfm3_q4_k_m(model) ||
         llama_model_meta_val_str(model, "lfm3.attention.key_length", key_length, sizeof(key_length)) < 0 ||
-        llama_model_meta_val_str(model, "lfm3.attention.value_length", value_length, sizeof(value_length)) < 0 ||
-        llama_model_meta_val_str(model, "general.file_type", file_type, sizeof(file_type)) < 0) {
+        llama_model_meta_val_str(model, "lfm3.attention.value_length", value_length, sizeof(value_length)) < 0) {
         return false;
     }
-    return strcmp(key_length, "128") == 0 && strcmp(value_length, "128") == 0 &&
-           strtol(file_type, NULL, 10) == LLAMA_FTYPE_MOSTLY_Q4_K_M;
+    return strcmp(key_length, "128") == 0 && strcmp(value_length, "128") == 0;
 }
 #endif
 
@@ -218,6 +229,27 @@ static bool init_chatml(MiniEngine *engine)
     ++engine->system_count;
     return true;
 }
+
+#ifdef MINI_CPU_FAST_OUTPUT
+static void configure_fast_output(MiniEngine *engine, int threads)
+{
+    if (threads != 4 || !is_lfm3_q4_k_m(engine->model) ||
+        llama_vocab_n_tokens(engine->vocab) != MINI_OUTPUT_VOCAB) {
+        return;
+    }
+    llama_token eog[MINI_OUTPUT_MAX_EOG];
+    size_t count = 0;
+    for (llama_token token = 0; token < MINI_OUTPUT_VOCAB; ++token) {
+        if (llama_vocab_is_eog(engine->vocab, token)) {
+            if (count == MINI_OUTPUT_MAX_EOG) {
+                return;
+            }
+            eog[count++] = token;
+        }
+    }
+    mini_enable_fast_output(engine->pool, eog, count);
+}
+#endif
 
 MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const char **error)
 {
@@ -285,6 +317,9 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     if (!engine->pool) {
         goto failed;
     }
+#ifdef MINI_CPU_FAST_OUTPUT
+    configure_fast_output(engine, threads);
+#endif
     llama_attach_threadpool(engine->context, engine->pool, NULL);
 
     // The backend can round its allocation up. Keep the requested user budget.
