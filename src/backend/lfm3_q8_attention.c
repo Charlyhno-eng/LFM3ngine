@@ -47,6 +47,7 @@ bool mini_q8_attention_group(
     const ggml_fp16_t *mask_row = mask ? mask->data : NULL;
     const float scale = ggml_get_op_params_f32(dst, 0);
     const ggml_from_float_t quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    const __m512i sign_bit = _mm512_set1_epi8(-128);
     for (int64_t kv_head = 0; kv_head < k->ne[2]; ++kv_head) {
         const int64_t first_head = kv_head * group_size;
         block_q8_0 query[group_size][blocks];
@@ -58,14 +59,15 @@ bool mini_q8_attention_group(
             quantize((const float *)(row), query[h], head_size);
         }
 
-        // Each half of a SIMD register holds one query's Q8_0 block.
+        // Each half holds one query's Q8_0 block with 128 added to each
+        // byte so VNNI can read the queries as unsigned.
         __m512i query_pairs[blocks][group_size / 2];
         __m512 query_scales[blocks][group_size / 2];
         for (int block = 0; block < blocks; ++block) {
             for (int pair = 0; pair < group_size / 2; ++pair) {
                 const block_q8_0 *first = &query[2 * pair][block];
                 const block_q8_0 *second = &query[2 * pair + 1][block];
-                query_pairs[block][pair] = mini_q8_join_queries(first, second);
+                query_pairs[block][pair] = _mm512_xor_si512(mini_q8_join_queries(first, second), sign_bit);
                 query_scales[block][pair] = _mm512_mask_blend_ps(
                     0xff00, _mm512_set1_ps(_cvtsh_ss(first->d)), _mm512_set1_ps(_cvtsh_ss(second->d)));
             }
@@ -84,13 +86,14 @@ bool mini_q8_attention_group(
             for (int block = 0; block < blocks; ++block) {
                 const __m256i *key_bytes = (const __m256i *)(k_row[block].qs);
                 const __m512i key = _mm512_broadcast_i64x4(_mm256_loadu_si256(key_bytes));
-                const __m512i absolute = _mm512_abs_epi8(key);
-                const __mmask64 negative = _mm512_movepi8_mask(key);
+                // Both query pairs share the subtraction of 128 * sum(key)
+                // in each four-byte dot product.
+                const __m512i correction = _mm512_sub_epi32(_mm512_setzero_si512(),
+                    _mm512_dpbusd_epi32(_mm512_setzero_si512(), sign_bit, key));
                 const __m512 key_scale = _mm512_set1_ps(_cvtsh_ss(k_row[block].d));
                 for (int pair = 0; pair < group_size / 2; ++pair) {
                     const __m512i quant = query_pairs[block][pair];
-                    const __m512i signed_query = _mm512_mask_sub_epi8(quant, negative, _mm512_setzero_si512(), quant);
-                    const __m512i products = _mm512_dpbusd_epi32(_mm512_setzero_si512(), absolute, signed_query);
+                    const __m512i products = _mm512_dpbusd_epi32(correction, quant, key);
                     dot[pair] = _mm512_fmadd_ps(_mm512_mul_ps(key_scale, query_scales[block][pair]),
                                                _mm512_cvtepi32_ps(products), dot[pair]);
                 }

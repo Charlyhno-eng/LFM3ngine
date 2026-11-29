@@ -6,6 +6,8 @@
 - [LFM3 memory allocation and CPU placement](optimization/lfm3-cpu-memory.md) records resident memory and decode measurements for demand-paged CPU buffers.
 - [LFM3 time to first token](optimization/lfm3-ttft.md) records the effects of batching the prompt and reusing decoded reply tokens.
 - [LFM3 and Kinetic on CPU](optimization/kinetic-cpu-study-2026-11-26.md)
+- [Kinetic 0.1.1 versus the current CPU backend](optimization/kinetic-cpu-comparison-2026-11-29.md)
+- [Shared SIMD work in CPU projections and attention](optimization/lfm3-cpu-kernel-experiments-2026-11-29.md)
 - [LFM3 CPU allocation and RAM](optimization/lfm3-cpu-allocation-2026-11-28.md)
 - [CPU attention cache at short and long contexts](optimization/lfm3-attention-cache-2026-11-27.md)
 - [CPU feed-forward reads, page sizes and long context](optimization/lfm3-cpu-ffn-memory-traffic-2026-11-27.md)

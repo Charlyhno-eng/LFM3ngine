@@ -552,6 +552,24 @@ static void paint_input(Chat *chat, int row, int columns)
     move(row, cursor_column);
 }
 
+static void paint_welcome(int columns, int height, bool has_default)
+{
+    const int width = columns > 54 ? 54 : columns - 1;
+    const int left = (columns - width) / 2;
+    const int top = HEADER_ROWS + (height > 4 ? (height - 4) / 2 : 0);
+
+    attron(A_BOLD);
+    mvaddnstr(top, left, has_default ? "Ask a question" : "Choose a model", width);
+    attroff(A_BOLD);
+    if (height >= 2) {
+        mvaddnstr(top + 1, left, has_default ? "The default model loads on your first message." :
+                  "Enter /model <path> to open a GGUF file.", width);
+    }
+    if (height >= 3 && has_default) {
+        mvaddnstr(top + (height >= 4 ? 3 : 2), left, "/model <path>   Choose another model", width);
+    }
+}
+
 static void render_chat(Chat *chat)
 {
     int rows, columns;
@@ -568,8 +586,10 @@ static void render_chat(Chat *chat)
     attron(A_BOLD);
     move(0, 0);
     add_clipped(name ? name : "Mini Inference", columns > 48 ? columns / 2 : columns / 3);
-    add_clipped(" | ", columns - 1 - getcurx(stdscr));
-    add_clipped(chat->notice, columns - 1 - getcurx(stdscr));
+    if (chat->notice) {
+        add_clipped(" | ", columns - 1 - getcurx(stdscr));
+        add_clipped(chat->notice, columns - 1 - getcurx(stdscr));
+    }
     if (chat->queued) {
         add_clipped(" | Question queued", columns - 1 - getcurx(stdscr));
     }
@@ -587,19 +607,17 @@ static void render_chat(Chat *chat)
     mvhline(HEADER_ROWS - 1, 0, ACS_HLINE, columns);
 
     const int height = rows - HEADER_ROWS - FOOTER_ROWS;
+    const bool welcome = !chat->ready && chat->job == NO_JOB && !chat->turn_count;
     if (chat->help) {
         for (int i = 0; i < height && i < (int)(sizeof(help_text) / sizeof(help_text[0])); ++i) {
             mvaddnstr(HEADER_ROWS + i, 0, help_text[i], columns - 1);
         }
+    } else if (welcome) {
+        paint_welcome(columns, height, chat->worker.options.model_path != NULL);
     } else {
         paint_transcript(chat, columns, height);
     }
-    const char *shortcuts = "/help   /new   /model   /stop   Ctrl+C Exit";
-    if (!chat->ready && chat->job == NO_JOB) {
-        shortcuts = chat->worker.options.model_path ?
-            "Ask a question or use /model to begin.   /help" :
-            "Use /model <path> to begin.   /help";
-    }
+    const char *shortcuts = welcome ? "/help   Ctrl+C Exit" : "/help   /new   /model   /stop   Ctrl+C Exit";
     mvaddnstr(rows - 2, 0, shortcuts, columns - 1);
     paint_input(chat, rows - 1, columns);
     refresh();
@@ -735,7 +753,6 @@ int mini_terminal_chat(MiniOptions options)
             .request = PTHREAD_COND_INITIALIZER,
             .options = options,
         },
-        .notice = "No model loaded",
         .draft = calloc(MINI_QUESTION_BYTES + 1, sizeof(wchar_t)),
         .resources = mini_resources(),
     };
