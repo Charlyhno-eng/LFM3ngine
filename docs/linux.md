@@ -23,7 +23,9 @@ Use `/model` to open the default model before asking anything.
 | --- | --- |
 | `/model /path/to/model.gguf` | Load a different file and start a fresh conversation. Paths with spaces can be entered directly. |
 | `/new` | Clear the transcript and start a fresh conversation with the current model. |
-| `/stop` | Stop the current response. |
+| `/status` | Show or hide details for the loaded model, including context usage, inference threads, and attention cache format. Details update when the current operation finishes. |
+| `/unload` | Release the model and clear the conversation when idle. The next question loads the default model, or use `/model <path>` to select one. |
+| Tab | Complete a unique slash-command suggestion shown above the input. |
 | Up and Down | Recall submitted prompts and return to the current draft. |
 | Page Up and Page Down | Scroll through the transcript. |
 | `/help` | Open or close the shortcut list. |
@@ -59,8 +61,9 @@ in the same directory. The `mini-inference` target builds both files.
 
 With input or output redirected, the program reads one question per line.
 Responses go to standard output as plain Markdown. Timing, RAM, CPU, and
-errors go to standard error. You can put `/model`, `/new`, and `/quit` on
-their own lines. Ctrl+C cancels the current operation and exits. If a default
+errors go to standard error. You can put `/model`, `/new`, `/status`,
+`/unload`, and `/quit` on their own lines. Status and unload messages also
+go to standard error. Ctrl+C cancels the current operation and exits. If a default
 file is unavailable, the first input can
 also be a bare GGUF path.
 
@@ -83,16 +86,16 @@ printf '%s\n' 'What is a page cache?' |
 
 LFM3 uses its direct-answer chat template. If the model opens a reasoning
 block, the chat hides it and counts its sampled tokens toward the 1,024-token
-reply limit and generation metrics. The conversation uses a 4,096-token
+reply limit and generation metrics. The conversation uses a 32,000-token
 context by default.
 
 Set `MINI_CONTEXT` to an integer between 128 and 32,768 to change the
 conversation budget. For example, run
-`MINI_CONTEXT=8192 ./build/mini-inference`. With LFM3 1.7B Q4_K_M, an AVX-512F,
+`MINI_CONTEXT=16384 ./build/mini-inference`. With LFM3 1.7B Q4_K_M, an AVX-512F,
 AVX-512BW and F16C CPU build, and four inference threads, budgets of
 8,192 tokens and above select the Q8_0 attention cache for the whole
-conversation. Short requests in that mode also use Q8_0. The
-4,096-token default uses F16. [CPU benchmark results](optimization/lfm3-attention-cache-2026-11-27.md)
+conversation. Short requests in that mode also use Q8_0. Context budgets
+below 8,192 tokens use F16. [CPU benchmark results](optimization/lfm3-attention-cache-2026-11-27.md)
 
 If CMake reports that the project has moved, configure a fresh build
 directory with `-B`. The cache stores absolute paths.

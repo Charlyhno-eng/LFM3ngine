@@ -3,6 +3,10 @@
 #include <math.h>
 #include <stdlib.h>
 
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
+
 enum {
     TOP_K = 50,
     SHORTLIST_SIZE = TOP_K + PENALTY_WINDOW,
@@ -28,6 +32,41 @@ static void sift_down(llama_token_data *heap, size_t count, size_t root)
     }
     heap[root] = token;
 }
+
+static bool offer_logit(llama_token_data heap[HEAP_SIZE], llama_token id, float score)
+{
+    if (score <= heap[0].logit) {
+        return true;
+    }
+    if (isnan(score)) {
+        return false;
+    }
+    heap[0] = (llama_token_data){id, score, 0.0f};
+    sift_down(heap, HEAP_SIZE, 0);
+    return true;
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2")))
+static llama_token scan_logits_avx2(const float *logits, llama_token id, llama_token vocab_size,
+                                  llama_token_data heap[HEAP_SIZE])
+{
+    for (; vocab_size - id >= 8; id += 8) {
+        const __m256 scores = _mm256_loadu_ps(logits + id);
+        const __m256 cutoff = _mm256_set1_ps(heap[0].logit);
+        // The cutoff can only rise as tokens enter the heap. Include unordered
+        // scores so that NaNs still cause the normal sampler fallback.
+        unsigned mask = _mm256_movemask_ps(_mm256_cmp_ps(scores, cutoff, _CMP_NLE_UQ));
+        for (; mask; mask &= mask - 1) {
+            const llama_token token = id + __builtin_ctz(mask);
+            if (!offer_logit(heap, token, logits[token])) {
+                return -1;
+            }
+        }
+    }
+    return id;
+}
+#endif
 
 static int descending_logit(const void *left, const void *right)
 {
@@ -57,16 +96,18 @@ static bool shortlist_logits(struct llama_sampler *chain, const float *logits,
     for (size_t parent = HEAP_SIZE / 2; parent > 0; --parent) {
         sift_down(candidates, HEAP_SIZE, parent - 1);
     }
-    for (; id < vocab_size; ++id) {
-        const float score = logits[id];
-        if (score <= candidates[0].logit) {
-            continue;
-        }
-        if (isnan(score)) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (__builtin_cpu_supports("avx2")) {
+        id = scan_logits_avx2(logits, id, vocab_size, candidates);
+        if (id < 0) {
             return false;
         }
-        candidates[0] = (llama_token_data){id, score, 0.0f};
-        sift_down(candidates, HEAP_SIZE, 0);
+    }
+#endif
+    for (; id < vocab_size; ++id) {
+        if (!offer_logit(candidates, id, logits[id])) {
+            return false;
+        }
     }
 
     // At most PENALTY_WINDOW logits can decrease. Keep the heap minimum

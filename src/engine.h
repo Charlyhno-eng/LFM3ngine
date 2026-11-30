@@ -39,10 +39,18 @@ typedef struct {
     const char *error;
 } MiniResult;
 
+typedef struct {
+    int used_tokens;
+    int context;
+    int threads;
+    bool q8_cache;
+} MiniEngineStatus;
+
 typedef void (*MiniOutput)(const char *bytes, size_t length, MiniStats stats, void *data);
 
 MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const char **error);
 void mini_close(MiniEngine *engine);
+MiniEngineStatus mini_status(const MiniEngine *engine);
 void mini_reset(MiniEngine *engine);
 MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *cancel,
                          MiniOutput output, void *data);

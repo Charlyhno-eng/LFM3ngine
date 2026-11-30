@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+enum { DEFAULT_BENCH_CONTEXT = 4096 };
+
 static void usage(FILE *stream, const char *program)
 {
     fprintf(stream,
@@ -20,7 +22,7 @@ static void usage(FILE *stream, const char *program)
             "  -p, --prompt TEXT     Ask a question (repeat for consecutive turns)\n"
             "      --report-every N  Report decode throughput every N token intervals\n"
             "  -h, --help            Show this help\n", program,
-            DEFAULT_CONTEXT, DEFAULT_MAX_TOKENS);
+            DEFAULT_BENCH_CONTEXT, DEFAULT_MAX_TOKENS);
 }
 
 static bool parse_number(const char *text, unsigned long minimum, unsigned long maximum,
@@ -67,7 +69,7 @@ static void report_output(const char *bytes, size_t length, MiniStats stats, voi
 int main(int argc, char **argv)
 {
     MiniOptions options = {
-        .context = DEFAULT_CONTEXT,
+        .context = DEFAULT_BENCH_CONTEXT,
         .max_tokens = DEFAULT_MAX_TOKENS,
         .seed = UINT32_MAX,
     };

@@ -4,7 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { MIN_CONTEXT = 128, DEFAULT_CONTEXT = 4096, MAX_CONTEXT = 32768, DEFAULT_MAX_TOKENS = 1024 };
+enum { MIN_CONTEXT = 128, DEFAULT_CHAT_CONTEXT = 32000, MAX_CONTEXT = 32768, DEFAULT_MAX_TOKENS = 1024 };
 
 static inline int mini_default_context(void)
 {
@@ -16,7 +16,7 @@ static inline int mini_default_context(void)
             return (int)context;
         }
     }
-    return DEFAULT_CONTEXT;
+    return DEFAULT_CHAT_CONTEXT;
 }
 
 static inline const char *mini_default_model(void)

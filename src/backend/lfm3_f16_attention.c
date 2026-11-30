@@ -39,38 +39,44 @@ typedef struct {
 
 static void accumulate_values(const ValueStep *steps, int count, __m256i accumulators[blocks][group_size])
 {
-    // Work on two adjacent vectors of each head at a time. This keeps
-    // the accumulators in registers across positions and outside expf calls.
-    for (int b = 0; b < blocks; b += 2) {
-        __m256i lo[group_size], hi[group_size];
+    // Keep four adjacent accumulators per head in registers across positions.
+    // Reuse each broadcast weight across all four vectors.
+    enum { stripe = 4 };
+    for (int b = 0; b < blocks; b += stripe) {
+        __m256i acc[group_size][stripe];
         for (int h = 0; h < group_size; ++h) {
-            lo[h] = accumulators[b][h];
-            hi[h] = accumulators[b + 1][h];
+            for (int j = 0; j < stripe; ++j) {
+                acc[h][j] = accumulators[b + j][h];
+            }
         }
         for (int i = 0; i < count; ++i) {
             const ValueStep *step = &steps[i];
-            const __m512 value_lo = load_f16(step->row + b * lanes);
-            const __m512 value_hi = load_f16(step->row + (b + 1) * lanes);
             if (step->rescale) {
                 for (int h = 0; h < group_size; ++h) {
                     if (step->rescale & (1u << h)) {
                         const __m512 scale = _mm512_set1_ps(step->scales[h]);
-                        lo[h] = _mm512_cvtps_ph(_mm512_mul_ps(_mm512_cvtph_ps(lo[h]), scale), 0);
-                        hi[h] = _mm512_cvtps_ph(_mm512_mul_ps(_mm512_cvtph_ps(hi[h]), scale), 0);
+                        for (int j = 0; j < stripe; ++j) {
+                            acc[h][j] = _mm512_cvtps_ph(_mm512_mul_ps(_mm512_cvtph_ps(acc[h][j]), scale), 0);
+                        }
                     }
                 }
             }
+            __m512 values[stripe];
+            for (int j = 0; j < stripe; ++j) {
+                values[j] = load_f16(step->row + (b + j) * lanes);
+            }
             for (int h = 0; h < group_size; ++h) {
-                const __m512 acc_lo = _mm512_cvtph_ps(lo[h]);
-                const __m512 acc_hi = _mm512_cvtph_ps(hi[h]);
                 const __m512 weight = _mm512_set1_ps(step->weights[h]);
-                lo[h] = _mm512_cvtps_ph(_mm512_fmadd_ps(value_lo, weight, acc_lo), 0);
-                hi[h] = _mm512_cvtps_ph(_mm512_fmadd_ps(value_hi, weight, acc_hi), 0);
+                for (int j = 0; j < stripe; ++j) {
+                    acc[h][j] = _mm512_cvtps_ph(
+                        _mm512_fmadd_ps(values[j], weight, _mm512_cvtph_ps(acc[h][j])), 0);
+                }
             }
         }
         for (int h = 0; h < group_size; ++h) {
-            accumulators[b][h] = lo[h];
-            accumulators[b + 1][h] = hi[h];
+            for (int j = 0; j < stripe; ++j) {
+                accumulators[b + j][h] = acc[h][j];
+            }
         }
     }
 }

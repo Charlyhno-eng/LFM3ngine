@@ -3,8 +3,10 @@
 - [Linux usage](linux.md) covers the interactive chat, its shortcuts and redirected input.
 - [Architecture](architecture.md) maps the source directories, build targets and conversation state.
 - [LFM3 decode benchmarks](optimization/lfm3-q4-k-m-decode.md) records the CPU and GPU comparisons.
+- [Campagne de débit CPU LFM3 du 30 novembre](optimization/lfm3-throughput-campaign-2026-11-30.md) couvre les projections, la spéculation, les contextes longs et les réglages CPU/GPU.
 - [LFM3 memory allocation and CPU placement](optimization/lfm3-cpu-memory.md) records resident memory and decode measurements for demand-paged CPU buffers.
 - [LFM3 time to first token](optimization/lfm3-ttft.md) records the effects of batching the prompt and reusing decoded reply tokens.
+- [Réutilisation du cache LFM3 inspirée de LMCache](optimization/lfm3-lmcache-2026-11-30.md) mesure le délai au premier token, le débit de décodage et la fidélité des réponses.
 - [LFM3 and Kinetic on CPU](optimization/kinetic-cpu-study-2026-11-26.md)
 - [Kinetic 0.1.1 versus the current CPU backend](optimization/kinetic-cpu-comparison-2026-11-29.md)
 - [Shared SIMD work in CPU projections and attention](optimization/lfm3-cpu-kernel-experiments-2026-11-29.md)
@@ -13,6 +15,7 @@
 - [CPU feed-forward reads, page sizes and long context](optimization/lfm3-cpu-ffn-memory-traffic-2026-11-27.md)
 - [CPU kernels and selective output-projection reads](optimization/lfm3-cpu-vnni-output-projection-2026-11-27.md)
 - [Decode throughput over several conversation turns](optimization/lfm3-conversation-throughput-2026-11-27.md)
+- [Débit d’attention sur les conversations longues](optimization/lfm3-attention-long-conversations-2026-11-30.md)
 - [CPU decode throughput and November architecture experiments](optimization/lfm3-cpu-throughput-2026-11-28.md)
 - [Decode throughput with default sampling](optimization/lfm3-default-sampling-throughput-2026-11-27.md)
 - [Decode throughput across long replies](optimization/lfm3-long-reply-throughput-2026-11-27.md)
@@ -22,6 +25,8 @@
 - [Décodage spéculatif DSpark sur LFM3 en CPU](optimization/lfm3-dspark-cpu-2026-11-29.md)
 - [Tri du vocabulaire à 2 bits pour accélérer LFM3](optimization/lfm3-fast-output-2026-11-29.md)
 - [Blocs de 256 poids pour réduire le coût de la projection de sortie LFM3](optimization/lfm3-output-blocks-2026-11-29.md)
+- [Présélection du vocabulaire LFM3 et traitement du cache d’attention](optimization/lfm3-output-lookup-2026-11-29.md)
+- [Préparation des activations et recalcul des scores LFM3](optimization/lfm3-activation-and-rescore-2026-11-29.md)
 - [Comparatif OpenSet et PrismML sur Bonsaï 2.5 27B](optimization/bonsai-2.5-openset-cpu-2026-11-29.md)
 - [Direct CPU projection loops](optimization/lfm3-direct-cpu-projections-2026-11-27.md)
 - [Weight prefetch and SIMD scale unpacking](optimization/lfm3-cpu-prefetch-2026-11-27.md)

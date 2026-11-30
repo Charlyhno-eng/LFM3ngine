@@ -34,6 +34,7 @@ static int run_lines(MiniOptions options)
     char *line = NULL;
     size_t capacity = 0;
     MiniEngine *engine = NULL;
+    char *loaded_model = NULL;
     bool had_load = false;
     int status = 0;
     while (!atomic_load_explicit(&cancel, memory_order_relaxed)) {
@@ -55,7 +56,24 @@ static int run_lines(MiniOptions options)
             break;
         }
         if (!strcmp(question, "/help")) {
-            fputs("/model [path]   /new   /quit   Ctrl+C to exit\n", stderr);
+            fputs("/model [path]   /new   /status   /unload   /quit   Ctrl+C to exit\n", stderr);
+            continue;
+        }
+        if (!strcmp(question, "/status")) {
+            char details[128];
+            mini_format_status(details, sizeof(details), mini_status(engine));
+            if (engine) {
+                fprintf(stderr, "Model %s\n", loaded_model);
+            }
+            fprintf(stderr, "%s | RAM %.1f MiB\n", details, mini_resources().rss_mib);
+            continue;
+        }
+        if (!strcmp(question, "/unload")) {
+            mini_close(engine);
+            engine = NULL;
+            free(loaded_model);
+            loaded_model = NULL;
+            fputs("No model loaded.\n", stderr);
             continue;
         }
         if (!strcmp(question, "/new")) {
@@ -77,7 +95,16 @@ static int run_lines(MiniOptions options)
                 status = 1;
                 continue;
             }
+            char *model = strdup(options.model_path);
+            if (!model) {
+                fputs("Insufficient memory to open the model.\n", stderr);
+                status = 1;
+                continue;
+            }
             mini_close(engine);
+            free(loaded_model);
+            loaded_model = model;
+            options.model_path = loaded_model;
             had_load = true;
             const char *error;
             engine = mini_open(&options, &cancel, &error);
@@ -116,6 +143,7 @@ static int run_lines(MiniOptions options)
     }
     free(line);
     mini_close(engine);
+    free(loaded_model);
     return atomic_load_explicit(&cancel, memory_order_relaxed) ? 128 + SIGINT : status;
 }
 

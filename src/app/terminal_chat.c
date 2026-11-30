@@ -29,6 +29,7 @@ typedef enum {
     OPEN_MODEL,
     GENERATE,
     RESET_CHAT,
+    UNLOAD_MODEL,
 } Job;
 
 typedef struct {
@@ -49,6 +50,7 @@ typedef struct {
     const char *input;
     Text pending;
     MiniResult result;
+    MiniEngineStatus status;
     bool done;
 } Worker;
 
@@ -63,6 +65,8 @@ typedef struct {
     bool ready;
     bool quit;
     bool help;
+    bool show_status;
+    MiniEngineStatus status;
     const char *notice;
     char *model;
     char *queued;
@@ -159,15 +163,21 @@ static void *run_worker(void *opaque)
             }
         } else if (job == GENERATE) {
             result = mini_generate(engine, input, &worker->cancel, stream, worker);
-        } else {
+        } else if (job == RESET_CHAT) {
             mini_reset(engine);
+        } else if (job == UNLOAD_MODEL) {
+            mini_close(engine);
+            engine = NULL;
         }
+
+        const MiniEngineStatus status = mini_status(engine);
 
         pthread_mutex_lock(&worker->lock);
         if (worker->result.error) {
             result.error = worker->result.error;
         }
         worker->result = result;
+        worker->status = status;
         worker->job = NO_JOB;
         worker->done = true;
     }
@@ -290,6 +300,7 @@ static bool receive(Chat *chat)
     }
     const MiniResult result = worker->result;
     const bool done = worker->done;
+    const MiniEngineStatus status = worker->status;
     pthread_mutex_unlock(&worker->lock);
     const bool changed = result.stats.tokens != chat->stats.tokens;
     chat->stats = result.stats;
@@ -299,10 +310,18 @@ static bool receive(Chat *chat)
 
     const Job finished = chat->job;
     chat->job = NO_JOB;
+    chat->status = status;
     if (finished == OPEN_MODEL) {
         chat->ready = !result.error;
     }
     chat->notice = result.error ? result.error : "Ready";
+    if (finished == UNLOAD_MODEL) {
+        free(chat->model);
+        chat->model = NULL;
+        chat->ready = false;
+        clear_transcript(chat);
+        chat->notice = "Model unloaded.";
+    }
     if (!result.error) {
         if (result.context_reset) {
             chat->notice = result.status == MINI_STOPPED ? "Stopped · Context reset" : "Context reset";
@@ -334,14 +353,6 @@ static void remember(Chat *chat, const char *question)
     chat->history[chat->history_count++] = copy;
 }
 
-static void stop(Chat *chat)
-{
-    if (chat->job == GENERATE) {
-        atomic_store_explicit(&chat->worker.cancel, true, memory_order_relaxed);
-        chat->notice = "Stopping…";
-    }
-}
-
 static bool submit(Chat *chat, char *line)
 {
     char *question = mini_trim_line(line);
@@ -349,12 +360,33 @@ static bool submit(Chat *chat, char *line)
         return true;
     }
     const char *path = mini_model_argument(question);
+    const bool status = !strcmp(question, "/status");
+    if (!status) {
+        chat->show_status = false;
+    }
     if (!strcmp(question, "/help")) {
         chat->help = !chat->help;
+    } else if (status) {
+        chat->help = false;
+        chat->show_status = !chat->show_status;
     } else if (!strcmp(question, "/quit")) {
         chat->quit = true;
-    } else if (!strcmp(question, "/stop")) {
-        stop(chat);
+    } else if (!strcmp(question, "/unload")) {
+        if (chat->job != NO_JOB) {
+            chat->notice = "Wait for the current operation to finish.";
+        } else {
+            free(chat->queued);
+            chat->queued = NULL;
+            if (!chat->ready) {
+                chat->notice = "No model loaded.";
+            } else if (start_job(chat, UNLOAD_MODEL, NULL)) {
+                chat->help = false;
+                chat->notice = "Unloading model…";
+            }
+        }
+    } else if (chat->job == UNLOAD_MODEL) {
+        chat->notice = "Wait for the model to finish unloading.";
+        return false;
     } else if (!strcmp(question, "/new")) {
         if (chat->ready && chat->job == NO_JOB && start_job(chat, RESET_CHAT, NULL)) {
             clear_transcript(chat);
@@ -488,12 +520,35 @@ static void paint_transcript(Chat *chat, int columns, int height)
 static const char *const help_text[] = {
     "/model [path]    Load a GGUF or open the default model.",
     "/new             Start a fresh conversation.",
-    "/stop            Stop the current reply.",
+    "/status          Show or hide context, threads and cache details.",
+    "/unload          Close the model and clear the conversation.",
+    "Tab              Complete the suggested slash command.",
     "Ctrl+C, Ctrl+D   Exit the chat (Ctrl+D on an empty prompt).",
     "Up/Down          Browse prompt history.",
     "PageUp/PageDown  Scroll the conversation.",
     "Enter a question while loading or generating to queue it.",
 };
+
+static const wchar_t *const commands[] = {
+    L"/help", L"/model", L"/new", L"/quit", L"/status", L"/unload",
+};
+
+enum { COMMAND_COUNT = sizeof(commands) / sizeof(commands[0]) };
+
+static size_t command_matches(const Chat *chat, const wchar_t *matches[COMMAND_COUNT])
+{
+    if (chat->draft[0] != L'/' || chat->cursor != chat->length) {
+        return 0;
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < COMMAND_COUNT; ++i) {
+        if (wcsncmp(chat->draft, commands[i], chat->length) == 0 &&
+            wcslen(commands[i]) > chat->length) {
+            matches[count++] = commands[i];
+        }
+    }
+    return count;
+}
 
 static int cell_width(wchar_t ch)
 {
@@ -612,13 +667,33 @@ static void render_chat(Chat *chat)
         for (int i = 0; i < height && i < (int)(sizeof(help_text) / sizeof(help_text[0])); ++i) {
             mvaddnstr(HEADER_ROWS + i, 0, help_text[i], columns - 1);
         }
+    } else if (chat->show_status) {
+        char details[128];
+        if (chat->job == NO_JOB) {
+            mini_format_status(details, sizeof(details), chat->status);
+        } else {
+            snprintf(details, sizeof(details), "Status available when the current operation finishes.");
+        }
+        mvaddnstr(HEADER_ROWS, 0, details, columns - 1);
     } else if (welcome) {
         paint_welcome(columns, height, chat->worker.options.model_path != NULL);
     } else {
         paint_transcript(chat, columns, height);
     }
-    const char *shortcuts = welcome ? "/help   Ctrl+C Exit" : "/help   /new   /model   /stop   Ctrl+C Exit";
-    mvaddnstr(rows - 2, 0, shortcuts, columns - 1);
+    const char *shortcuts = welcome
+        ? "/help  /status  /unload  Ctrl+C Exit"
+        : "/help  /status  /unload  /new  /model  Ctrl+C Exit";
+    const wchar_t *matches[COMMAND_COUNT];
+    const size_t count = command_matches(chat, matches);
+    if (count) {
+        mvaddnstr(rows - 2, 0, count == 1 ? "Tab  " : "Commands  ", columns - 1);
+        for (size_t i = 0; i < count && getcurx(stdscr) < columns - 1; ++i) {
+            addnwstr(matches[i], columns - 1 - getcurx(stdscr));
+            addnstr("  ", columns - 1 - getcurx(stdscr));
+        }
+    } else {
+        mvaddnstr(rows - 2, 0, shortcuts, columns - 1);
+    }
     paint_input(chat, rows - 1, columns);
     refresh();
 }
@@ -686,6 +761,14 @@ static void read_key(Chat *chat, int kind, wint_t key)
             chat->cursor = chat->length;
             return;
         }
+    }
+    if (kind == OK && key == '\t') {
+        const wchar_t *matches[COMMAND_COUNT];
+        if (command_matches(chat, matches) == 1) {
+            wcscpy(chat->draft, matches[0]);
+            chat->length = chat->cursor = wcslen(chat->draft);
+        }
+        return;
     }
     if ((kind == OK && (key == '\n' || key == '\r')) || (kind == KEY_CODE_YES && key == KEY_ENTER)) {
         const size_t length = wcstombs(NULL, chat->draft, 0);

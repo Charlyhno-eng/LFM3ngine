@@ -68,6 +68,8 @@ struct MiniEngine {
     int capacity;
     int position;
     int max_tokens;
+    int threads;
+    bool q8_cache;
 };
 
 static double now(void)
@@ -280,6 +282,7 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     }
 
     const int threads = options->threads ? options->threads : auto_threads();
+    engine->threads = threads;
     struct llama_context_params context = llama_context_default_params();
     context.n_ctx = (uint32_t)options->context;
     // Larger prompt batches amortize weight reads across more LFM3 tokens.
@@ -294,14 +297,14 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     context.n_threads = threads;
     context.n_threads_batch = threads;
 #ifdef MINI_CPU_Q8_ATTENTION
-    // Select the format once per conversation context. The default 4K budget
-    // keeps F16, including short conversations.
+    // Select the cache format once for the entire conversation.
     if (options->context >= 8192 && threads == 4 &&
         mini_cpu_supports_q8_attention() && supports_q8_cache(engine->model)
     ) {
         struct llama_context_params quantized = context;
         quantized.type_k = quantized.type_v = GGML_TYPE_Q8_0;
         engine->context = llama_init_from_model(engine->model, quantized);
+        engine->q8_cache = engine->context != NULL;
     }
 #endif
     if (!engine->context) {
@@ -361,6 +364,19 @@ void mini_close(MiniEngine *engine)
     // Return unused heap pages before this process opens another model.
     malloc_trim(0);
 #endif
+}
+
+MiniEngineStatus mini_status(const MiniEngine *engine)
+{
+    if (!engine) {
+        return (MiniEngineStatus){0};
+    }
+    return (MiniEngineStatus){
+        .used_tokens = engine->position + engine->pending_answer_count,
+        .context = engine->capacity,
+        .threads = engine->threads,
+        .q8_cache = engine->q8_cache,
+    };
 }
 
 void mini_reset(MiniEngine *engine)

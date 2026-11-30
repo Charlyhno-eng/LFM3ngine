@@ -27,6 +27,16 @@ void mini_report_stats(MiniStats stats)
     }
 }
 
+void mini_format_status(char *buffer, size_t size, MiniEngineStatus status)
+{
+    if (!status.context) {
+        snprintf(buffer, size, "No model loaded.");
+        return;
+    }
+    snprintf(buffer, size, "Context %d/%d tokens | %d threads | KV cache %s",
+             status.used_tokens, status.context, status.threads, status.q8_cache ? "Q8_0" : "F16");
+}
+
 static double seconds(clockid_t clock)
 {
     struct timespec t;

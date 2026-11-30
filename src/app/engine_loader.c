@@ -31,7 +31,7 @@ static bool load_engine(const char **error)
         *error = "Cannot open mini-inference-engine.so beside mini-inference.";
         return false;
     }
-    api = dlsym(handle, "mini_engine_api_v2");
+    api = dlsym(handle, "mini_engine_api_v3");
     if (!api) {
         dlclose(handle);
         *error = "Incompatible inference engine.";
@@ -50,6 +50,11 @@ void mini_close(MiniEngine *engine)
     if (engine) {
         api->close(engine);
     }
+}
+
+MiniEngineStatus mini_status(const MiniEngine *engine)
+{
+    return engine ? api->status(engine) : (MiniEngineStatus){0};
 }
 
 void mini_reset(MiniEngine *engine)
