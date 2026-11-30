@@ -84,5 +84,5 @@ Run both benchmark executables three times with `--model "$model"`,
 The other workloads use the French and Python prompts from the earlier
 benchmark notes. [Decode benchmark notes](lfm3-q4-k-m-decode.md)
 
-To measure peak RSS, prefix a direct `mini-inference-bench` invocation with
+To measure peak RSS, prefix a direct `LFM3ngine-bench` invocation with
 `/usr/bin/time -f '%M'`. The reported value is in KiB.

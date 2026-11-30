@@ -68,7 +68,9 @@ typedef struct {
     bool show_status;
     MiniEngineStatus status;
     const char *notice;
+    MiniModelPreference *preference;
     char *model;
+    bool remember_model;
     char *queued;
     MiniStats stats;
     MiniResources resources;
@@ -260,7 +262,7 @@ static void start_question(Chat *chat, char *question)
     chat->notice = "Generating…";
 }
 
-static void open_model(Chat *chat, const char *path)
+static void open_model(Chat *chat, const char *path, bool remember_model)
 {
     if (!path) {
         chat->notice = "Enter /model followed by a GGUF path.";
@@ -277,6 +279,7 @@ static void open_model(Chat *chat, const char *path)
     }
     free(chat->model);
     chat->model = model;
+    chat->remember_model = remember_model;
     chat->ready = false;
     clear_transcript(chat);
     chat->notice = "Loading model…";
@@ -315,6 +318,10 @@ static bool receive(Chat *chat)
         chat->ready = !result.error;
     }
     chat->notice = result.error ? result.error : "Ready";
+    if (finished == OPEN_MODEL && chat->ready && chat->remember_model &&
+            !mini_remember_model(chat->preference, chat->model)) {
+        chat->notice = "Could not save the model path.";
+    }
     if (finished == UNLOAD_MODEL) {
         free(chat->model);
         chat->model = NULL;
@@ -353,6 +360,30 @@ static void remember(Chat *chat, const char *question)
     chat->history[chat->history_count++] = copy;
 }
 
+static void edit_model_path(Chat *chat)
+{
+    static const wchar_t prefix[] = L"/model ";
+    const size_t prefix_length = sizeof(prefix) / sizeof(prefix[0]) - 1;
+    const char *path = chat->model ? chat->model : mini_preferred_model(chat->preference);
+    size_t length = 0;
+    if (path && strlen(path) <= MINI_QUESTION_BYTES - prefix_length) {
+        length = mbstowcs(chat->draft + prefix_length, path,
+                          MINI_QUESTION_BYTES - prefix_length);
+        if (length == (size_t)-1) {
+            length = 0;
+        }
+    }
+    wmemcpy(chat->draft, prefix, prefix_length);
+    chat->length = chat->cursor = prefix_length + length;
+    chat->draft[chat->length] = L'\0';
+    chat->left = 0;
+    chat->history_index = chat->history_count;
+    free(chat->saved_draft);
+    chat->saved_draft = NULL;
+    chat->help = false;
+    chat->notice = length ? "Edit the GGUF path, then press Enter." : "Enter a GGUF path.";
+}
+
 static bool submit(Chat *chat, char *line)
 {
     char *question = mini_trim_line(line);
@@ -371,6 +402,9 @@ static bool submit(Chat *chat, char *line)
         chat->show_status = !chat->show_status;
     } else if (!strcmp(question, "/quit")) {
         chat->quit = true;
+    } else if (path && !*path) {
+        edit_model_path(chat);
+        return false;
     } else if (!strcmp(question, "/unload")) {
         if (chat->job != NO_JOB) {
             chat->notice = "Wait for the current operation to finish.";
@@ -395,11 +429,16 @@ static bool submit(Chat *chat, char *line)
             chat->notice = "Wait for the current operation to finish.";
         }
     } else if (path) {
-        if (chat->job == NO_JOB) {
-            open_model(chat, *path ? path : chat->worker.options.model_path);
-        } else {
+        chat->help = false;
+        if (chat->job != NO_JOB) {
             chat->notice = "Wait for the current operation to finish.";
+            return false;
         }
+        if (!mini_model_file_readable(path)) {
+            chat->notice = "GGUF file missing or unreadable. Edit the path.";
+            return false;
+        }
+        open_model(chat, path, true);
     } else if (strlen(question) > MINI_QUESTION_BYTES) {
         chat->notice = "The question is too long for this context.";
     } else if (chat->job != NO_JOB && chat->queued) {
@@ -419,7 +458,7 @@ static bool submit(Chat *chat, char *line)
             free(chat->queued);
             chat->queued = copy;
             if (chat->job == NO_JOB) {
-                open_model(chat, chat->worker.options.model_path);
+                open_model(chat, mini_preferred_model(chat->preference), false);
             }
         }
     }
@@ -518,7 +557,8 @@ static void paint_transcript(Chat *chat, int columns, int height)
 }
 
 static const char *const help_text[] = {
-    "/model [path]    Load a GGUF or open the default model.",
+    "/model           Edit the current or default GGUF path.",
+    "/model <path>    Load and remember the specified GGUF.",
     "/new             Start a fresh conversation.",
     "/status          Show or hide context, threads and cache details.",
     "/unload          Close the model and clear the conversation.",
@@ -621,8 +661,30 @@ static void paint_welcome(int columns, int height, bool has_default)
                   "Enter /model <path> to open a GGUF file.", width);
     }
     if (height >= 3 && has_default) {
-        mvaddnstr(top + (height >= 4 ? 3 : 2), left, "/model <path>   Choose another model", width);
+        mvaddnstr(top + (height >= 4 ? 3 : 2), left, "/model   Edit the GGUF path", width);
     }
+}
+
+static void paint_help(const Chat *chat, int columns, int height)
+{
+    WINDOW *panel = derwin(stdscr, height, columns, HEADER_ROWS, 0);
+    if (!panel) {
+        return;
+    }
+    const bool loading = chat->job == OPEN_MODEL;
+    const char *model = chat->ready || loading ? chat->model : mini_preferred_model(chat->preference);
+    if (model) {
+        wprintw(panel, "%s GGUF: ", loading ? "Loading" : chat->ready ? "Loaded" : "Default");
+        waddstr(panel, model);
+    } else {
+        waddstr(panel, "No default GGUF configured.");
+    }
+    const int first = getcury(panel) + (getcurx(panel) != 0);
+    for (int i = 0; first + i < height && i < (int)(sizeof(help_text) / sizeof(help_text[0])); ++i) {
+        mvwaddnstr(panel, first + i, 0, help_text[i], columns - 1);
+    }
+    wsyncup(panel);
+    delwin(panel);
 }
 
 static void render_chat(Chat *chat)
@@ -640,7 +702,7 @@ static void render_chat(Chat *chat)
     name = name ? name + 1 : chat->model;
     attron(A_BOLD);
     move(0, 0);
-    add_clipped(name ? name : "Mini Inference", columns > 48 ? columns / 2 : columns / 3);
+    add_clipped(name ? name : "LFM3ngine", columns > 48 ? columns / 2 : columns / 3);
     if (chat->notice) {
         add_clipped(" | ", columns - 1 - getcurx(stdscr));
         add_clipped(chat->notice, columns - 1 - getcurx(stdscr));
@@ -664,9 +726,7 @@ static void render_chat(Chat *chat)
     const int height = rows - HEADER_ROWS - FOOTER_ROWS;
     const bool welcome = !chat->ready && chat->job == NO_JOB && !chat->turn_count;
     if (chat->help) {
-        for (int i = 0; i < height && i < (int)(sizeof(help_text) / sizeof(help_text[0])); ++i) {
-            mvaddnstr(HEADER_ROWS + i, 0, help_text[i], columns - 1);
-        }
+        paint_help(chat, columns, height);
     } else if (chat->show_status) {
         char details[128];
         if (chat->job == NO_JOB) {
@@ -676,13 +736,13 @@ static void render_chat(Chat *chat)
         }
         mvaddnstr(HEADER_ROWS, 0, details, columns - 1);
     } else if (welcome) {
-        paint_welcome(columns, height, chat->worker.options.model_path != NULL);
+        paint_welcome(columns, height, mini_preferred_model(chat->preference) != NULL);
     } else {
         paint_transcript(chat, columns, height);
     }
     const char *shortcuts = welcome
-        ? "/help  /status  /unload  Ctrl+C Exit"
-        : "/help  /status  /unload  /new  /model  Ctrl+C Exit";
+        ? "/help  /model  /status  /unload  Ctrl+C Exit"
+        : "/help  /model  /status  /unload  /new  Ctrl+C Exit";
     const wchar_t *matches[COMMAND_COUNT];
     const size_t count = command_matches(chat, matches);
     if (count) {
@@ -823,7 +883,7 @@ static void read_key(Chat *chat, int kind, wint_t key)
     }
 }
 
-int mini_terminal_chat(MiniOptions options)
+int mini_terminal_chat(MiniOptions options, MiniModelPreference *preference)
 {
     SCREEN *screen = newterm(NULL, stdout, stdin);
     if (!screen) {
@@ -831,6 +891,7 @@ int mini_terminal_chat(MiniOptions options)
     }
     options.quiet_backend = true;
     Chat chat = {
+        .preference = preference,
         .worker = {
             .lock = PTHREAD_MUTEX_INITIALIZER,
             .request = PTHREAD_COND_INITIALIZER,

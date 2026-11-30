@@ -31,8 +31,8 @@ larger context budget with short prompts and do not measure the effect of
 filling the context.
 
 ```sh
-model=/home/charly/Documents/Autres/IA-models/LFM3-1.7B-Q4_K_M.gguf
-./build/mini-inference-bench --model "$model" --context 4096 --threads 4 \
+model=/path/to/LFM3-1.7B-Q4_K_M.gguf
+./build/LFM3ngine-bench --model "$model" --context 4096 --threads 4 \
   --seed 2041 --max-tokens 128 \
   --prompt 'Explain how Linux uses a page cache and illustrate it with a practical example.' \
   --prompt 'Write a short scene about a cartographer who discovers a missing island.' \

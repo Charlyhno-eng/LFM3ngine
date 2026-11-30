@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(mini_inference VERSION 0.1.0 LANGUAGES C CXX)
+project(LFM3ngine VERSION 0.1.0 LANGUAGES C CXX)
 
 option(MINI_TERMINAL_UI "Build the interactive ncurses interface" ON)
 
@@ -44,13 +44,14 @@ mini_compact_llama_bpe(llama)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT GGML_CPU_HBM)
     mini_allocate_cpu_buffers_on_demand(ggml-base)
     mini_tune_cpu_graph_buffers(ggml-base)
-    target_sources(llama PRIVATE src/backend/lfm_graph_scratch.cpp)
+    mini_expose_llama_scheduler(llama)
     set(mini_mapped_cpu_buffers ON)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     mini_tune_llama_cpu(ggml-cpu)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         mini_tune_x86_k_quants(ggml-cpu)
+        mini_tune_x86_tiled_offsets(ggml-cpu)
         set(mini_fast_output ON)
     endif()
     mini_tune_llama_attention(ggml-cpu)
@@ -72,35 +73,36 @@ if(mini_fast_output)
     target_compile_definitions(mini-engine PRIVATE MINI_CPU_FAST_OUTPUT)
 endif()
 
-add_executable(mini-inference
+add_executable(LFM3ngine
     src/app/main.c
     src/app/engine_loader.c
+    src/app/model_preference.c
     src/app/terminal_io.c)
-target_include_directories(mini-inference PRIVATE src)
-target_compile_features(mini-inference PRIVATE c_std_11)
-target_link_libraries(mini-inference PRIVATE ${CMAKE_DL_LIBS})
+target_include_directories(LFM3ngine PRIVATE src)
+target_compile_features(LFM3ngine PRIVATE c_std_11)
+target_link_libraries(LFM3ngine PRIVATE ${CMAKE_DL_LIBS})
 if(MINI_TERMINAL_UI)
     set(CURSES_NEED_WIDE TRUE)
     find_package(Curses REQUIRED)
     find_package(Threads REQUIRED)
-    target_sources(mini-inference PRIVATE src/app/terminal_chat.c)
-    target_compile_definitions(mini-inference PRIVATE MINI_TERMINAL_UI)
-    target_include_directories(mini-inference PRIVATE ${CURSES_INCLUDE_DIRS})
-    target_link_libraries(mini-inference PRIVATE ${CURSES_LIBRARIES} Threads::Threads)
+    target_sources(LFM3ngine PRIVATE src/app/terminal_chat.c)
+    target_compile_definitions(LFM3ngine PRIVATE MINI_TERMINAL_UI)
+    target_include_directories(LFM3ngine PRIVATE ${CURSES_INCLUDE_DIRS})
+    target_link_libraries(LFM3ngine PRIVATE ${CURSES_LIBRARIES} Threads::Threads)
 endif()
-target_compile_options(mini-inference PRIVATE -Wall -Wextra -Wpedantic)
-target_link_options(mini-inference PRIVATE $<$<CONFIG:Release>:LINKER:--strip-all>)
+target_compile_options(LFM3ngine PRIVATE -Wall -Wextra -Wpedantic)
+target_link_options(LFM3ngine PRIVATE $<$<CONFIG:Release>:LINKER:--strip-all>)
 
-add_library(mini-inference-engine MODULE src/app/engine_module.c)
-target_link_libraries(mini-inference-engine PRIVATE mini-engine)
-target_link_options(mini-inference-engine PRIVATE
+add_library(LFM3ngine-engine MODULE src/app/engine_module.c)
+target_link_libraries(LFM3ngine-engine PRIVATE mini-engine)
+target_link_options(LFM3ngine-engine PRIVATE
     LINKER:--exclude-libs,ALL
     $<$<CONFIG:Release>:LINKER:--strip-all>)
-set_target_properties(mini-inference-engine PROPERTIES PREFIX "")
-add_dependencies(mini-inference mini-inference-engine)
+set_target_properties(LFM3ngine-engine PROPERTIES PREFIX "")
+add_dependencies(LFM3ngine LFM3ngine-engine)
 
-add_executable(mini-inference-bench EXCLUDE_FROM_ALL
+add_executable(LFM3ngine-bench EXCLUDE_FROM_ALL
     src/app/benchmark.c
     src/app/terminal_io.c)
-target_compile_options(mini-inference-bench PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(mini-inference-bench PRIVATE mini-engine)
+target_compile_options(LFM3ngine-bench PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(LFM3ngine-bench PRIVATE mini-engine)

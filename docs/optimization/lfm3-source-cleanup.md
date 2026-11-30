@@ -13,7 +13,7 @@ Both benchmarks used native GCC 13.3 Release builds and LFM3 1.7B Q4_K_M
 on a Core i7-1195G7. Runs used a warm model file, four inference threads,
 a 4,096-token context, seed 2026 and the default sampler. Each executable
 generated 96 tokens per run. Each prompt ran twice per executable, with
-the order reversed in the second round.
+the order reversed in the second turn.
 
 | Prompt | Before, tok/s | After, tok/s |
 | --- | ---: | ---: |

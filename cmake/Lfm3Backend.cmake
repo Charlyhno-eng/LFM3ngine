@@ -120,6 +120,31 @@ function(mini_compact_llama_bpe target)
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
+function(mini_expose_llama_scheduler target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(context_source "llama-context.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${context_source}")
+    file(READ "${source_dir}/${context_source}" context_code)
+    if(NOT context_source IN_LIST sources OR NOT context_code MATCHES "llama_context::get_sched")
+        message(FATAL_ERROR "Review the context scheduler accessor when updating llama.cpp.")
+    endif()
+    set(accessor [=[
+extern "C" LLAMA_API ggml_backend_sched_t mini_llama_get_scheduler(struct llama_context * ctx);
+
+ggml_backend_sched_t mini_llama_get_scheduler(struct llama_context * ctx) {
+    return ctx->get_sched();
+}
+]=])
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-context-mini.cpp")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${context_code}\n${accessor}" @ONLY)
+    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    list(REMOVE_ITEM sources "${context_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
 function(mini_allocate_cpu_buffers_on_demand target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
@@ -316,13 +341,73 @@ function(mini_tune_llama_cpu target)
         "if ((nr1 == 1 && nth <= 4) || nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {"
         cpu_code "${cpu_code}")
 
+    set(pool_member "struct ggml_threadpool {\n")
+    set(pool_tail "    enum ggml_status ec;\n};")
+    set(pool_init "        threadpool->n_barrier_passed = 0;\n")
+    set(matmul "void ggml_compute_forward_mul_mat(\n")
+    foreach(anchor pool_member pool_tail pool_init matmul)
+        string(FIND "${cpu_code}" "${${anchor}}" offset)
+        string(FIND "${cpu_code}" "${${anchor}}" last REVERSE)
+        if(offset EQUAL -1 OR NOT offset EQUAL last)
+            message(FATAL_ERROR "Review the LFM3 CPU threadpool when updating llama.cpp.")
+        endif()
+    endforeach()
+    string(REPLACE "${pool_tail}" "    enum ggml_status ec;\n    atomic_bool mini_short_decode;\n};"
+        cpu_code "${cpu_code}")
+    string(REPLACE "${pool_init}" "${pool_init}        atomic_init(&threadpool->mini_short_decode, true);\n"
+        cpu_code "${cpu_code}")
+    set(short_decode_accessors [=[#include "lfm3_short_decode.h"
+
+void mini_cpu_set_short_decode(struct ggml_threadpool *pool, bool enabled) {
+    if (atomic_load_explicit(&pool->mini_short_decode, memory_order_relaxed) != enabled) {
+        atomic_store_explicit(&pool->mini_short_decode, enabled, memory_order_relaxed);
+    }
+}
+
+bool mini_cpu_short_decode(const struct ggml_threadpool *pool) {
+    return atomic_load_explicit(&pool->mini_short_decode, memory_order_relaxed);
+}
+
+]=])
+    string(REPLACE "${matmul}" "${short_decode_accessors}${matmul}" cpu_code "${cpu_code}")
+
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
-        set(pool_member "struct ggml_threadpool {\n")
-        set(pool_init "        threadpool->n_barrier_passed = 0;\n")
+        set(graph_fusion "static int ggml_cpu_try_fuse_ops(")
+        string(REPLACE "${graph_fusion}" "#include \"lfm3_swiglu_matvec.h\"\n\n${graph_fusion}"
+            cpu_code "${cpu_code}")
+        set(rms_fusion "    if (node->op == GGML_OP_RMS_NORM) {\n        // RMS_NORM + MUL fusion")
+        set(fusion_init "            ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);")
+        set(swiglu_init [=[
+#if MINI_X86_K_ROWS
+            // Leave explicitly forced tiled matmuls on the regular graph path.
+            const char *tiled = getenv("GGML_CPU_TILED_MM_FORCE");
+            mini_swiglu_matvec_enabled = !(tiled && atoi(tiled) == 1);
+#endif]=])
+        set(swiglu_fusion [=[#if MINI_X86_K_ROWS
+    if (node->op == GGML_OP_GLU && mini_cpu_short_decode(params->threadpool) &&
+        node_n + 1 < cgraph->n_nodes &&
+        cgraph->nodes[node_n + 1]->op == GGML_OP_MUL_MAT) {
+        const enum ggml_op ops[] = { GGML_OP_GLU, GGML_OP_MUL_MAT };
+        const int outputs[] = { node_n + 1 };
+        if (ggml_can_fuse_subgraph(cgraph, node_n, 2, ops, outputs, 1) &&
+            mini_fuse_swiglu_matvec(params, node, cgraph->nodes[node_n + 1])) {
+            return 1;
+        }
+    }
+#endif
+]=])
+        foreach(anchor graph_fusion rms_fusion fusion_init)
+            string(FIND "${cpu_code}" "${${anchor}}" offset)
+            if(offset EQUAL -1)
+                message(FATAL_ERROR "Review the LFM3 feed-forward graph fusion when updating llama.cpp.")
+            endif()
+        endforeach()
+        string(REPLACE "${rms_fusion}" "${swiglu_fusion}${rms_fusion}" cpu_code "${cpu_code}")
+        string(REPLACE "${fusion_init}" "${fusion_init}\n${swiglu_init}" cpu_code "${cpu_code}")
+
         set(pool_free "    ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));")
-        set(matmul "void ggml_compute_forward_mul_mat(\n")
         set(quantized "    ggml_barrier(params->threadpool);\n\n#if GGML_USE_LLAMAFILE")
-        foreach(anchor pool_member pool_init pool_free matmul quantized)
+        foreach(anchor pool_free quantized)
             string(FIND "${cpu_code}" "${${anchor}}" offset)
             string(FIND "${cpu_code}" "${${anchor}}" last REVERSE)
             if(offset EQUAL -1 OR NOT offset EQUAL last)
@@ -501,6 +586,20 @@ function(mini_tune_x86_k_quants target)
     endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${quant_source}")
     file(READ "${source_dir}/${quant_source}" quant_code)
+    set(q8_reference "    quantize_row_q8_K_ref(x, y, k);")
+    string(FIND "${quant_code}" "${q8_reference}" first)
+    string(FIND "${quant_code}" "${q8_reference}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "Review Q8_K activation quantization when updating llama.cpp.")
+    endif()
+    set(q8_wrapper "void quantize_row_q8_K(")
+    string(REPLACE "${q8_wrapper}" "#include \"lfm3_q8_k_quantize.h\"\n\n${q8_wrapper}" quant_code "${quant_code}")
+    set(q8_dispatch [=[#if MINI_X86_K_ROWS && defined(__AVX512BW__)
+    mini_quantize_q8_k(x, y, k);
+#else
+    quantize_row_q8_K_ref(x, y, k);
+#endif]=])
+    string(REPLACE "${q8_reference}" "${q8_dispatch}" quant_code "${quant_code}")
     foreach(quant q4 q6)
         string(FIND "${quant_code}" "\nvoid ggml_vec_dot_${quant}_K_q8_K(" kernel_start)
         if(kernel_start EQUAL -1)
@@ -543,6 +642,51 @@ function(mini_replace_attention_code variable before after)
     endif()
     string(REPLACE "${before}" "${after}" code "${${variable}}")
     set(${variable} "${code}" PARENT_SCOPE)
+endfunction()
+
+function(mini_tune_x86_tiled_offsets target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(tiled_dir "${source_dir}/ggml-cpu/tiled")
+    set(tiled_source "ggml-cpu/tiled/tiled-kernel.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${tiled_source}")
+    file(READ "${source_dir}/${tiled_source}" tiled_code)
+    set(offset_loop "    if constexpr (HAS_MIN) {\n        for (int s = 0; s < NB; s++) {")
+    string(FIND "${tiled_code}" "${offset_loop}" first)
+    string(FIND "${tiled_code}" "${offset_loop}" last REVERSE)
+    if(NOT tiled_source IN_LIST sources OR first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "Review the tiled VNNI weight offsets when updating llama.cpp.")
+    endif()
+
+    set(paired_offsets [=[#if defined(__AVX512BW__)
+    if constexpr (HAS_MIN && SUBBLK == 32) {
+        // Q4_K and Q5_K offsets are unsigned six-bit values, and sums
+        // of 32 signed activation bytes fit in signed 16 bits.
+        for (int s = 0; s < NB; s += 2) {
+            const int32_t *activation_sums = &bsums[(bs_off + s * NS) * bs_stride + j0];
+            const __m512i lo = _mm512_add_epi32(_mm512_load_si512(activation_sums),
+                                               _mm512_load_si512(activation_sums + bs_stride));
+            const __m512i hi = _mm512_add_epi32(_mm512_load_si512(activation_sums + 2 * bs_stride),
+                                               _mm512_load_si512(activation_sums + 3 * bs_stride));
+            const __m512i pairs = _mm512_mask_blend_epi16(0xaaaaaaaa, lo, _mm512_slli_epi32(hi, 16));
+            for (int t = 0; t < NUM_ROWS; t++) {
+                const int32_t *mins = &src0.mins[(i0 + t) * nb_stride + nb_off + s];
+                const __m512i offsets = _mm512_set1_epi32(mins[0] | (mins[1] << 16));
+                s2_acc[t] = _mm512_dpwssd_epi32(s2_acc[t], pairs, offsets);
+            }
+        }
+    } else
+#endif
+]=])
+    string(REPLACE "${offset_loop}" "${paired_offsets}${offset_loop}" tiled_code "${tiled_code}")
+
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-tiled-kernel-lfm3.cpp")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${tiled_code}" @ONLY)
+    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
+        PROPERTIES INCLUDE_DIRECTORIES "${tiled_dir}")
+    list(REMOVE_ITEM sources "${tiled_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
 function(mini_tune_llama_attention target)
@@ -639,7 +783,21 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
     set(grouped_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
     set(insert "#include \"vec.h\"\n")
     mini_replace_attention_code(code "${insert}"
-        "${insert}#include \"lfm3_f16_attention.h\"\n#include \"lfm3_q8_attention.h\"\n")
+        "${insert}#include \"lfm3_f16_attention.h\"\n#include \"lfm3_q8_attention.h\"\n#include \"lfm3_short_decode.h\"\n")
+
+    set(before "    if (use_split_kv_path) {")
+    set(after [=[#if MINI_Q8_GROUPED_ATTENTION
+    // With one cache page, there is no split-KV reduction to preserve.
+    if (!use_ref && neq1 == 1 && neq3 == 1 && q->type == GGML_TYPE_F32 &&
+        k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && nek1 < 512 &&
+        mini_cpu_short_decode(params->threadpool) &&
+        mini_q8_attention_short(dst, ith, nth, 0, nullptr)) {
+        return;
+    }
+#endif
+
+    if (use_split_kv_path) {]=])
+    mini_replace_attention_code(code "${before}" "${after}")
 
     set(before [=[        if (ic_start < nek1) {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
@@ -652,7 +810,14 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
         f16_grouped = k->type == GGML_TYPE_F16 &&
             mini_f16_attention_group(dst, ith, nth, chunk_size, partials_base);
 #endif
-        if (!f16_grouped && ic_start < nek1) {
+        bool q8_short = false;
+#if MINI_Q8_GROUPED_ATTENTION
+        // Padding and the sliding-window mask can leave whole KV chunks empty.
+        q8_short = k->type == GGML_TYPE_Q8_0 && nek1 <= 1024 &&
+            mini_cpu_short_decode(params->threadpool) &&
+            mini_q8_attention_short(dst, ith, nth, chunk_size, partials_base);
+#endif
+        if (!f16_grouped && !q8_short && ic_start < nek1) {
             bool grouped = false;
 #if MINI_Q8_GROUPED_ATTENTION
             grouped = k->type == GGML_TYPE_Q8_0 &&
@@ -669,9 +834,29 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
     set(before [=[        } else {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
                 float * q_partials = chunk_partials + q_head * partial_stride;]=])
-    set(after [=[        } else if (!f16_grouped) {
+    set(after [=[        } else if (!f16_grouped && !q8_short) {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
                 float * q_partials = chunk_partials + q_head * partial_stride;]=])
+    mini_replace_attention_code(code "${before}" "${after}")
+
+    set(insert "// Reduction function: combines partial results across KV chunks\n")
+    mini_replace_attention_code(code "${insert}"
+        "#include \"lfm3_q8_prefill.inc\"\n\n${insert}")
+
+    set(before [=[        // total rows in q
+        const int64_t nr = neq1*neq2*neq3;]=])
+    set(after [=[        const int64_t query_tiles = (neq1 + ggml_fa_tile_config::Q - 1) / ggml_fa_tile_config::Q;
+        const int64_t grouped_tiles = query_tiles * nek2;
+        const bool group_prefill = !use_ref && grouped_tiles >= nth && mini_q8_can_group_prefill(dst);
+        const int64_t nr = group_prefill ? grouped_tiles : neq1*neq2*neq3;]=])
+    mini_replace_attention_code(code "${before}" "${after}")
+
+    set(before [=[            if (use_tiled) {
+                ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);]=])
+    set(after [=[            if (group_prefill) {
+                mini_q8_group_prefill(params, dst, ir0, ir1);
+            } else if (use_tiled) {
+                ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);]=])
     mini_replace_attention_code(code "${before}" "${after}")
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-ops-lfm3.cpp")

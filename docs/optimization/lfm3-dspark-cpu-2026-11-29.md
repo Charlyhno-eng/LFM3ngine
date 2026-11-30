@@ -1,66 +1,57 @@
-# Décodage spéculatif DSpark sur LFM3 en CPU
+# DSpark speculative decoding for LFM3 on CPU
 
-Le brouillon communautaire DSpark pour LFM3 propose plusieurs tokens.
-llama.cpp vérifie ces tokens avec le modèle principal, selon le même
-principe général que le décodage MTP de Bonsaï. Le brouillon a quatre
-couches d’attention et un vocabulaire de proposition de 32 000 tokens.
-Les poids Q4_K_M du modèle principal restent identiques.
-[Modèle DSpark](https://huggingface.co/rasyosef/LFM3-1.7B-DSpark-GGUF/tree/8eb1b8ae46f7186c76cdaf861feff39ab150163d) · [Support DSpark dans llama.cpp](https://github.com/ggml-org/llama.cpp/pull/25173)
+The DSpark community drafter for LFM3 offers several tokens. llama.cpp checks these tokens
+with the main model, according to the same general principle as Bonsaï's MTP decoding.
+The draft has four layers of attention and a proposal vocabulary of 32,000 tokens. The
+Q4_K_M weights of the main model remain the same. [DSpark model](https://huggingface.co/rasyosef/LFM3-1.7B-DSpark-GGUF/tree/8eb1b8ae46f7186c76cdaf861feff39ab150163d)
+· [DSpark support in llama.cpp](https://github.com/ggml-org/llama.cpp/pull/25173)
 
-## Protocole
+## Benchmark setup
 
-Intel Core i7-1195G7, quatre threads CPU, contexte de 4 096 tokens,
-cache K/V F16 et une conversation active à la fois. Mini Inference
-utilise le binaire Release de l’étude OpenSet, basé sur `cfd80f8`.
-Le serveur expérimental vient de llama.cpp `074f1f3f`, compilé avec
-GCC 13.3 en Release natif. Les variantes du serveur partagent ce
-binaire et les mêmes paramètres. Les brouillons Q4_0 et Q4_K_M sont
-quantifiés localement à partir du brouillon F16, avec `llama-quantize`.
-[Révision llama.cpp](https://github.com/ggml-org/llama.cpp/tree/074f1f3f730c1d17f34645d62c1859c74bedbdd8)
+Intel Core i7-1195G7, four CPU threads, context of 4,096 tokens, caches K/V F16 and one
+active conversation at a time. LFM3ngine uses the Release binary of OpenSet study,
+based on `cfd80f8`. The experimental server comes from llama.cpp `074f1f3f`, compiled
+with GCC 13.3 as native release. Server variants share this binary and the same
+parameters. The Q4_0 and Q4_K_M drafts are quantized locally from the F16 draft, with
+`llama-quantize`. [Revision llama.cpp](https://github.com/ggml-org/llama.cpp/tree/074f1f3f730c1d17f34645d62c1859c74bedbdd8)
 
-Une réponse de 64 tokens pour chacun des trois premiers tours de
-[l’étude Kinetic](kinetic-cpu-comparison-2026-11-29.md#prompts), récit
-martien en anglais, explication Linux en français et code Python
-pour une file SQLite. Le benchmark utilise la sélection du token
-le plus probable pour comparer les identifiants générés. Le serveur
-est préchauffé par une courte réponse distincte et le cache de
-préfixe est désactivé sur les requêtes mesurées. Le débit compte les
-intervalles entre le premier et le dernier token. Le RSS du serveur
-est le pic du processus pendant l’ensemble des requêtes.
+A response of 64 tokens for each on each of the three first-turn prompts from [Kinetic study](kinetic-cpu-comparison-2026-11-29.md#prompts), Martian narrative in English,
+Linux explanation in French and Python code for a SQLite task queue. The benchmark uses the
+most likely token selection to compare the generated identifiers. The server is
+preheated by a separate short response and the prefix cache is disabled on the measured
+queries. The throughput counts the intervals between the first and last token. The server RSS
+is the peak of the process during all queries.
 
-Le gain apparié est la médiane des trois écarts par question face
-au même serveur avec DSpark désactivé. Le débit de Mini Inference
-mesure le chat actuel sur le même ensemble. Les mesures couvrent
-du dialogue court et un seul réglage d’échantillonnage. L’annonce du
-brouillon allant jusqu’à 3,1× vient d’un banc vLLM sur GPU avec un
-autre format du modèle principal.
-[Résultats et matériel du brouillon](https://huggingface.co/LiquidAI/LFM3-1.7B/discussions/29)
+The paired gain is the median of the three deviations per question against the same server with DSpark disabled. LFM3ngine throughput measures the current chat on the same
+set. The measurements cover short dialogue and only one sampling setting. The
+announcement of the draft up to 3.1× comes from a vLLM bench on a GPU with a different format for the main model. [Original drafter results](https://huggingface.co/LiquidAI/LFM3-1.7B/discussions/29)
 
-## Résultats
+## Results
 
-| Configuration | Récit, tok/s | Linux, tok/s | SQLite, tok/s | Médiane, tok/s | Écart apparié | RSS, Mio |
+| Configuration | Story, tok/s | Linux, tok/s | SQLite, tok/s | Median, tok/s | Paired difference | RSS, MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Mini Inference actuel | 25,32 | 25,60 | 25,62 | 25,60 | — | 1 122 |
-| llama.cpp, sans brouillon | 23,33 | 24,42 | 23,65 | 23,65 | — | 1 891 |
-| DSpark Q8_0, largeur 2 | 19,67 | 17,30 | 21,33 | 19,67 | −15,67 % | 2 328 |
-| DSpark Q4_0, largeur 2 | 20,10 | 18,21 | 22,16 | 20,10 | −13,84 % | 2 303 |
-| DSpark Q4_K_M, largeur 4 | 17,74 | 16,79 | 21,80 | 17,74 | −23,97 % | 2 306 |
+| Current LFM3ngine | 25.32 | 25.60 | 25.62 | 25.60 | — | 1,122 |
+| llama.cpp, without draft | 23.33 | 24.42 | 23.65 | 23.65 | — | 1,891 |
+| DSpark Q8_0, width 2 | 19.67 | 17.30 | 21.33 | 19.67 | −15.67 % | 2,328 |
+| DSpark Q4_0, width 2 | 20.10 | 18.21 | 22.16 | 20.10 | −13.84 % | 2,303 |
+| DSpark Q4_K_M, width 4 | 17.74 | 16.79 | 21.80 | 17.74 | −23.97 % | 2,306 |
 
-- DSpark Q8_0, largeur 2 accepte 72 tokens sur 229, reproduit 3/3 suites de tokens et donne un écart apparié de −22,31 % face à Mini Inference.
-- DSpark Q4_0, largeur 2 accepte 74 tokens sur 228, reproduit 3/3 suites de tokens et donne un écart apparié de −20,62 % face à Mini Inference.
-- DSpark Q4_K_M, largeur 4 accepte 78 tokens sur 425, reproduit 2/3 suites de tokens et donne un écart apparié de −29,96 % face à Mini Inference.
+- DSpark Q8_0, width 2 accepts 72 tokens out of 229, reproduces 3/3 token sequences and
+  gives a paired difference of -22.31% against LFM3ngine.
+- DSpark Q4_0, width 2 accepts 74 tokens out of 228, reproduces 3/3 token sequences and
+  gives a paired difference of -20.62% against LFM3ngine.
+- DSpark Q4_K_M, width 4 accepts 78 tokens on 425, reproduces 2/3 token sequences and
+  gives a paired difference of -29.96 per cent against LFM3ngine.
 
-Les variantes DSpark ont été écartées après cette série. Le modèle
-principal lit environ 1,1 Go de poids. Le brouillon ajoute ses
-propres lectures, puis la vérification doit traiter les propositions.
-Sur ces réponses, le temps économisé par les tokens acceptés
-reste inférieur à ce coût.
+The DSpark variants were discarded after this series. The main model reads about 1.1 GB
+of weight. The draft adds its its own weight reads, and verification has to process the proposals.
+On these answers, the time saved by the accepted tokens remains less than this cost.
 
 ## Reproduction
 
-Compiler `llama-server` à la révision ci-dessus avec `-DGGML_NATIVE=ON`
-et `-DGGML_OPENMP=OFF`, puis le lancer sur un socket local.
-Pour le contrôle, omettre les arguments à partir de `-md`.
+Compile `llama-server` to the above revision with `-DGGML_NATIVE=ON` and
+`-DGGML_OPENMP=OFF`, then run it on a local socket. For control, omit arguments from
+`-md`.
 
 ```sh
 llama-server -m "$model" -ngl 0 -t 4 -tb 4 --poll 0 -c 4096 -b 512 -ub 512 \
@@ -69,10 +60,7 @@ llama-server -m "$model" -ngl 0 -t 4 -tb 4 --poll 0 -c 4096 -b 512 -ub 512 \
   --spec-draft-n-max 2 --spec-draft-n-min 0 --spec-draft-p-min 0
 ```
 
-Envoyer à `/completion` la question formatée en ChatML avec le
-message système de Mini Inference et le suffixe `<think></think>`.
-Utiliser `temperature: 0`, `seed: 2026`, `n_predict: 64`,
-`stream: true`, `return_tokens: true` et `cache_prompt: false`.
-Le dernier événement contient le nombre de tokens proposés et
-acceptés. Pour mesurer Mini, utiliser `mini-inference-bench --model
-"$model" -g -t 4 -c 4096 -s 2026 -n 64 -p "$question"`.
+Send to `/completion` the ChatML formatted question with the system message of LFM3ngine and the `<think></think>` suffix. Use `temperature: 0`, `seed: 2026`,
+`n_predict: 64`, `stream: true`, `return_tokens: true` and `cache_prompt: false`. The
+last event contains the number of proposed and accepted tokens. To measure LFM3ngine, use
+`LFM3ngine-bench --model "$model" -g -t 4 -c 4096 -s 2026 -n 64 -p "$question"`.

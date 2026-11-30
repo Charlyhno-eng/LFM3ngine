@@ -83,11 +83,13 @@ and changing software prefetch hints were also screened and dropped.
 
 ## Reproduce
 
+The example prompt is an English translation of the original French wording.
+
 ```sh
-cmake --build build --target mini-inference mini-inference-bench --parallel 4
-model=/home/charly/Documents/Autres/IA-models/LFM3-1.7B-Q4_K_M.gguf
-prompt='Explique en français comment Linux utilise son cache de pages au cours de la lecture répétée d’un fichier, puis décris ce qui change quand la mémoire vient à manquer.'
+cmake --build build --target LFM3ngine LFM3ngine-bench --parallel 4
+model=/path/to/LFM3-1.7B-Q4_K_M.gguf
+prompt='Explain in French how Linux uses its page cache when a program repeatedly reads a file, then describe what changes when memory runs low.'
 /usr/bin/time -f 'CPU %U + %S s | peak RSS %M KiB' \
-  ./build/mini-inference-bench --model "$model" --context 4096 \
+  ./build/LFM3ngine-bench --model "$model" --context 4096 \
   --seed 2026 --max-tokens 160 --prompt "$prompt"
 ```

@@ -81,5 +81,5 @@ each benchmark and the system returned to balanced.
 ## Benchmark prompts
 
 - “Write a detailed science fiction story about a cartographer exploring a missing island. Develop the characters, landscape and dialogue.”
-- “Explique le fonctionnement du cache de pages sous Linux, avec des exemples et une discussion détaillée des effets sur les performances.”
+- “Explain how the Linux page cache works, with examples and a detailed discussion of the performance effects.” The benchmark used the French wording.
 - “Write a Python implementation of an LRU cache using a hash map and an explicit doubly linked list. Explain the invariants and provide a usage example.”

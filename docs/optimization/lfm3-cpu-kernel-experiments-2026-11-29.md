@@ -2,15 +2,15 @@
 
 Kinetic reuses quantized operands across multiple dot products. An
 ik_llama.cpp change similarly reuses broadcasts in its quantized
-matrix–vector kernels. These experiments apply the same idea to Mini
-Inference's existing CPU backend while continuing to map the original
+matrix–vector kernels. These experiments apply the same idea to LFM3ngine's
+existing CPU backend while continuing to map the original
 GGUF directly. [Kinetic 0.1.1](https://github.com/veloresearch/kinetic/releases/tag/v0.1.1) · [ik_llama.cpp PR 2813](https://github.com/ikawrakow/ik_llama.cpp/pull/2813)
 
 ## Benchmark conditions
 
 LFM3 1.7B Q4_K_M ran on an Intel Core i7-1195G7 under Linux, using
-llama.cpp b11960 from Mini Inference commit `1538b48`. The reference
-and experimental `mini-inference-bench` binaries were built in Release
+llama.cpp b11960 from LFM3ngine commit `1538b48`. The reference
+and experimental `LFM3ngine-bench` binaries were built in Release
 with GCC 13.3 and native CPU instructions. Each run used four threads,
 seed 2026, the default sampler, warm model pages and two successive
 prompts with the conversation context reused. The experiments ran

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="title description">
+  <title id="title">LFM3ngine</title>
+  <desc id="description">A processor logo with a numeral three beside the LFM3ngine wordmark and the tagline High-performance CPU-only inference.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1">
+      <stop stop-color="#0d1820"/>
+      <stop offset="1" stop-color="#101f29"/>
+    </linearGradient>
+    <linearGradient id="accent" x2="1" y2="1">
+      <stop stop-color="#adf4b0"/>
+      <stop offset="1" stop-color="#5edfc2"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="1198" height="298" rx="25" fill="url(#background)" stroke="#2b4048" stroke-width="2"/>
+  <g transform="translate(321 150)" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M-25-77v18m25-18v18m25-18v18M-25 77V59m25 18V59m25 18V59M-77-25h18m-18 25h18m-18 25h18m136-50H59m18 25H59m18 25H59" fill="none" stroke="#73bda9" stroke-width="4"/>
+    <rect x="-59" y="-59" width="118" height="118" rx="25" fill="#132d32" stroke="url(#accent)" stroke-width="3"/>
+    <path d="M-18-28h36L0-3h7a16 16 0 0 1 0 32h-25" fill="none" stroke="url(#accent)" stroke-width="10"/>
+  </g>
+  <text x="445" y="153" fill="#eff9f5" font-family="system-ui, sans-serif" font-size="92" font-weight="750" letter-spacing="-4"><tspan fill="#99efc3">LFM3</tspan>ngine</text>
+  <text x="449" y="207" fill="#b4c9cd" font-family="ui-monospace, monospace" font-size="24" font-weight="500">High-performance CPU-only inference</text>
+</svg>

@@ -11,24 +11,28 @@ Build and launch commands are in the
 
 Inference runs locally. The engine reads a GGUF already present on the
 machine and uses llama.cpp as a native library. Copy the model to the
-machine and set `MINI_MODEL` to its local path.
+machine and open it with `/model /path/to/model.gguf`.
 
 ## Terminal chat
 
-Run `./build/mini-inference` in a terminal using a UTF-8 locale. Type a
+Run `./build/LFM3ngine` in a terminal using a UTF-8 locale. Type a
 question to load the default model and queue that question automatically.
-Use `/model` to open the default model before asking anything.
+Use `/model` to edit the current GGUF path, or the default path before a
+model has been selected. Press Enter to load the path in the input field.
+If the file is missing or unreadable, the path stays in the input field so
+you can correct it and press Enter again.
 
 | Input | Action |
 | --- | --- |
-| `/model /path/to/model.gguf` | Load a different file and start a fresh conversation. Paths with spaces can be entered directly. |
+| `/model` | Fill the input with the GGUF path so you can edit it. Use Backspace or Delete to remove characters, or Ctrl+U to clear the input. |
+| `/model /path/to/model.gguf` | Load a file, remember its absolute path after a successful load, and start a fresh conversation. Paths with spaces can be entered directly. |
 | `/new` | Clear the transcript and start a fresh conversation with the current model. |
 | `/status` | Show or hide details for the loaded model, including context usage, inference threads, and attention cache format. Details update when the current operation finishes. |
 | `/unload` | Release the model and clear the conversation when idle. The next question loads the default model, or use `/model <path>` to select one. |
 | Tab | Complete a unique slash-command suggestion shown above the input. |
 | Up and Down | Recall submitted prompts and return to the current draft. |
 | Page Up and Page Down | Scroll through the transcript. |
-| `/help` | Open or close the shortcut list. |
+| `/help` | Open or close the shortcut list and show the GGUF path for the loaded, loading, or default model. |
 | Ctrl+C, `/quit`, or Ctrl+D on an empty prompt | Exit. |
 
 While the model is loading or answering, press Enter to queue one question.
@@ -44,31 +48,34 @@ The throughput averages the token intervals from the first generated token to
 the latest one, including at the end of the response.
 On a multicore machine, 100% CPU corresponds to one fully occupied core.
 
-The default file is
-`/home/charly/Documents/Autres/IA-models/LFM3-1.7B-Q4_K_M.gguf`.
-Set `MINI_MODEL` to select a different default.
+The chat saves the selected path in `$XDG_CONFIG_HOME/LFM3ngine/model-path`
+or `~/.config/LFM3ngine/model-path`. On later launches, the first question
+opens the saved model. The chat also reads paths saved before the rename
+until you select a model in LFM3ngine. Set `MINI_MODEL` to override the
+saved choice at launch.
 
 ```sh
-MINI_MODEL="/path/to/model.gguf" ./build/mini-inference
+MINI_MODEL="/path/to/model.gguf" ./build/LFM3ngine
 ```
 
 The chat accepts LiquidAI LFM3 text GGUFs with a compatible chat template.
 
-When moving the build, keep `mini-inference` and `mini-inference-engine.so`
-in the same directory. The `mini-inference` target builds both files.
+When moving the build, keep `LFM3ngine` and `LFM3ngine-engine.so`
+in the same directory. The `LFM3ngine` target builds both files.
 
 ## Pipes and redirected input
 
 With input or output redirected, the program reads one question per line.
 Responses go to standard output as plain Markdown. Timing, RAM, CPU, and
-errors go to standard error. You can put `/model`, `/new`, `/status`,
-`/unload`, and `/quit` on their own lines. Status and unload messages also
+errors go to standard error. You can put `/help`, `/model`, `/new`, `/status`,
+`/unload`, and `/quit` on their own lines. Help (including the GGUF path), status, and unload messages also
 go to standard error. Ctrl+C cancels the current operation and exits. If a default
 file is unavailable, the first input can
 also be a bare GGUF path.
+In line mode, `/model` without a path loads the default model.
 
 ```sh
-printf '%s\n' 'What is a page cache?' 'Give a Linux example.' | ./build/mini-inference
+printf '%s\n' 'What is a page cache?' 'Give a Linux example.' | ./build/LFM3ngine
 ```
 
 On a machine used for scripts or line-by-line chat, build with ncurses
@@ -77,9 +84,9 @@ or over a pipe. Install only `build-essential` and `cmake` on Debian.
 
 ```sh
 cmake -S . -B build-minimal -DMINI_TERMINAL_UI=OFF
-cmake --build build-minimal --target mini-inference --parallel 4
+cmake --build build-minimal --target LFM3ngine --parallel 4
 printf '%s\n' 'What is a page cache?' |
-    MINI_MODEL="/path/to/model.gguf" ./build-minimal/mini-inference
+    MINI_MODEL="/path/to/model.gguf" ./build-minimal/LFM3ngine
 ```
 
 ## Response length
@@ -91,7 +98,7 @@ context by default.
 
 Set `MINI_CONTEXT` to an integer between 128 and 32,768 to change the
 conversation budget. For example, run
-`MINI_CONTEXT=16384 ./build/mini-inference`. With LFM3 1.7B Q4_K_M, an AVX-512F,
+`MINI_CONTEXT=16384 ./build/LFM3ngine`. With LFM3 1.7B Q4_K_M, an AVX-512F,
 AVX-512BW and F16C CPU build, and four inference threads, budgets of
 8,192 tokens and above select the Q8_0 attention cache for the whole
 conversation. Short requests in that mode also use Q8_0. Context budgets
@@ -102,7 +109,7 @@ directory with `-B`. The cache stores absolute paths.
 
 ## Automatic generation acceleration
 
-Mini Inference automatically uses an approximate vocabulary shortlist
+LFM3ngine automatically uses an approximate vocabulary shortlist
 with a GCC x86-64 build supporting AVX-512BW, AVX-512VL and VNNI, four CPU
 threads and a compatible LFM3 1.7B Q4_K_M GGUF. The engine creates a
 64.5 MiB vocabulary projection on first use. It calculates original Q6_K
@@ -116,9 +123,9 @@ when the acceleration is unavailable.
 Use the separate benchmark with LFM3 1.7B Q4_K_M and an ordinary prompt.
 
 ```sh
-cmake --build build --target mini-inference-bench --parallel 4
-model=/home/charly/Documents/Autres/IA-models/LFM3-1.7B-Q4_K_M.gguf
-./build/mini-inference-bench --model "$model" --threads 4 --context 4096 \
+cmake --build build --target LFM3ngine-bench --parallel 4
+model=/path/to/LFM3-1.7B-Q4_K_M.gguf
+./build/LFM3ngine-bench --model "$model" --threads 4 --context 4096 \
   --seed 2026 --max-tokens 128 --prompt "Explain how the Linux page cache works."
 ```
 

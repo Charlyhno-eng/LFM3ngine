@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "engine.h"
+#include "model_preference.h"
 #include "options.h"
 #include "terminal_io.h"
 
@@ -23,21 +24,20 @@ static void interrupt(int signal)
     atomic_store_explicit(&cancel, true, memory_order_relaxed);
 }
 
-static int run_lines(MiniOptions options)
+static int run_lines(MiniOptions options, MiniModelPreference *preference)
 {
     struct sigaction action = { .sa_handler = interrupt };
     sigemptyset(&action.sa_mask);
     sigaction(SIGINT, &action, NULL);
 
     const bool interactive = isatty(STDIN_FILENO);
-    const char *default_model = options.model_path;
     char *line = NULL;
     size_t capacity = 0;
     MiniEngine *engine = NULL;
     char *loaded_model = NULL;
-    bool had_load = false;
     int status = 0;
     while (!atomic_load_explicit(&cancel, memory_order_relaxed)) {
+        const char *default_model = mini_preferred_model(preference);
         if (interactive) {
             fputs(engine || default_model ? "> " : "/model <GGUF path> > ", stderr);
         }
@@ -57,6 +57,12 @@ static int run_lines(MiniOptions options)
         }
         if (!strcmp(question, "/help")) {
             fputs("/model [path]   /new   /status   /unload   /quit   Ctrl+C to exit\n", stderr);
+            const char *model = engine ? loaded_model : default_model;
+            if (model) {
+                fprintf(stderr, "%s GGUF: %s\n", engine ? "Loaded" : "Default", model);
+            } else {
+                fputs("No default GGUF configured.\n", stderr);
+            }
             continue;
         }
         if (!strcmp(question, "/status")) {
@@ -84,8 +90,7 @@ static int run_lines(MiniOptions options)
         }
 
         const char *path = mini_model_argument(question);
-        // Without a default, keep accepting a bare GGUF path as the first input.
-        if (!path && !engine && !default_model && !had_load) {
+        if (!path && !engine && !default_model && mini_model_file_readable(question)) {
             path = question;
         }
         if (path || !engine) {
@@ -105,7 +110,6 @@ static int run_lines(MiniOptions options)
             free(loaded_model);
             loaded_model = model;
             options.model_path = loaded_model;
-            had_load = true;
             const char *error;
             engine = mini_open(&options, &cancel, &error);
             if (atomic_load_explicit(&cancel, memory_order_relaxed)) {
@@ -115,6 +119,9 @@ static int run_lines(MiniOptions options)
                 fprintf(stderr, "%s (%s)\n", error, options.model_path);
                 status = 1;
                 continue;
+            }
+            if (path && *path && !mini_remember_model(preference, loaded_model)) {
+                fputs("Could not save the model path.\n", stderr);
             }
             if (interactive) {
                 fprintf(stderr, "Loaded %s\n", options.model_path);
@@ -154,20 +161,22 @@ int main(int argc, char **argv)
         return 2;
     }
     MiniOptions options = {
-        .model_path = mini_default_model(),
         .context = mini_default_context(),
         .max_tokens = DEFAULT_MAX_TOKENS,
         .seed = UINT32_MAX,
     };
+    MiniModelPreference preference = mini_model_preference();
     setlocale(LC_CTYPE, "");
+    int status = -1;
 #ifdef MINI_TERMINAL_UI
     const char *term = getenv("TERM");
     if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && term && *term && strcmp(term, "dumb")) {
-        const int status = mini_terminal_chat(options);
-        if (status >= 0) {
-            return status;
-        }
+        status = mini_terminal_chat(options, &preference);
     }
 #endif
-    return run_lines(options);
+    if (status < 0) {
+        status = run_lines(options, &preference);
+    }
+    mini_free_model_preference(&preference);
+    return status;
 }

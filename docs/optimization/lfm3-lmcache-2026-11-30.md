@@ -1,216 +1,186 @@
-# Réutilisation du cache LFM3 inspirée de LMCache
+# LMCache-inspired LFM3 cache reuse
 
-LMCache conserve et recharge les états KV entre requêtes ou entre moteurs
-pour éviter de recalculer un préfixe commun. Le rapport couvre également
-la séparation du traitement du prompt et du décodage sur des workers
-distincts. Mini Inference réutilise déjà l’état de la conversation en
-cours. L’expérience porte sur la réutilisation d’un même document entre
-sessions indépendantes sur un seul CPU.
-[Documentation LMCache](https://docs.lmcache.ai/index.html) ·
-[Rapport technique LMCache](https://arxiv.org/abs/2510.09665)
+LMCache stores and reloads KV states between queries or between engines to avoid
+recalculating a common prefix. The report also covers the separation of processing
+prompt and decoding on separate workers. LFM3ngine already reuses the status of the
+current conversation. The experiment involves reusing the same document between
+independent sessions on a single CPU. [LMCache documentation](https://docs.lmcache.ai/index.html) · [Technical report LMCache](https://arxiv.org/abs/2510.09665)
 
-Le prototype utilise les API de capture d’état de llama.cpp dans
-`mini-inference-bench`. LFM3 combine de l’attention globale, de l’attention
-à fenêtre glissante et des convolutions courtes. La capture contient les
-caches d’attention et l’état des convolutions. Les variantes enregistrent
-l’état d’une séquence ou celui du contexte entier. Chaque fichier contient
-aussi les tokens du préfixe, comparés à ceux du nouveau prompt avant
-restauration. La restauration rétablit la position et l’historique des
-tokens utilisé par le sampler. Une variante compresse le fichier avec
-Zstandard niveau 1 et le décompresse avant restauration. Ce choix reprend
-l’idée de compresser les états stockés illustrée par CacheGen.
+The prototype uses the state capture APIs of llama.cpp in `LFM3ngine-bench`. LFM3
+combines global attention, sliding-window attention and short convolutions. The capture
+contains the attention caches and convolution state. Variants record the state of a
+sequence or that of the entire context. Each file also contains the prefix tokens so the prototype can check them against each new prompt before restoring the state. Restoration also recovers
+the position and history of the tokens used by the sampler. A variant compresses the
+file with Zstandard level 1 and decompresses it before restoring the state. This choice takes
+over the idea of compressing the stored states illustrated by CacheGen.
 [CacheGen](https://arxiv.org/abs/2310.07240)
 
-## Protocole
+## Benchmark setup
 
-- LFM3 1.7B Q4_K_M, Core i7-1195G7, 4 threads CPU, Linux 6.8.0-147,
-  profil équilibré sur secteur. Build Release natif, GCC 13.3, llama.cpp
-  b11960 fourni par Mini Inference. Base `f1d9567` avec le sampler local
-  présent au début de l’essai.
-- Trois demandes naturelles par scénario, avec les graines 2026, 711 et
-  17. Les consignes demandent des guides d’exploitation, une explication
-  ou une revue technique à partir de la documentation du dépôt. Elles
-  exploitent un préfixe documentaire commun. Chaque génération est
-  plafonnée à 128 tokens et chaque passage ouvre un moteur neuf. L’ordre
-  des variantes de sauvegarde par séquence est permuté entre demandes.
-- Le budget court de 4 096 tokens utilise le cache d’attention F16
-  du moteur. Le budget long de 8 192 tokens utilise le cache Q8_0. La
-  capture intervient à une frontière de lot de 512 tokens pour garder
-  les mêmes découpages du prompt dans les comparaisons.
-- Le débit de décodage mesure les intervalles entre le premier et le
-  dernier token. Le délai au premier token commence à l’entrée de
-  `mini_generate`, après chargement du GGUF, et inclut l’éventuelle
-  restauration. La durée de réponse somme ce délai et les intervalles de
-  décodage. Le pic RSS est mesuré par GNU time pour le processus entier.
-- Le fichier GGUF est préchauffé dans le cache de pages de Linux. Les
-  mesures principales utilisent aussi les fichiers d’état en cache de
-  pages. Le contrôle SSD évince seulement le fichier d’état avec
-  `posix_fadvise` et vérifie son absence avec `mincore` avant chaque
-  essai. Le support est un NVMe Micron 2210.
-- L’identité des réponses est vérifiée octet pour octet pour chaque
-  consigne et chaque graine. Cette mesure vérifie la reproductibilité
-  du texte émis.
+- LFM3 1.7B Q4_K_M, Core i7-1195G7, 4 threads CPU, Linux 6.8.0-147, balanced power profile on mains power. Build Release native, GCC 13.3, llama.cpp b11960 provided by LFM3ngine.
+  Base `f1d9567` with the local sampler present at the beginning of the trial.
+- Three natural prompts per scenario, with seeds 2026, 711 and
+  17. The instructions require operating guides, an explanation or a technical review
+      based on the documentation of the repository. They operate a the same document prefix. Each generation is capped at 128 tokens and each passage opens a new
+      engine. The order of backup variants by sequence is switched between prompts.
+- The short budget of 4,096 tokens uses the F16 attention cache of the engine. The long
+  budget of 8,192 tokens uses the Q8_0 cache. The capture occurs at a 512-token batch boundary to keep the same cuts of the prompt in comparisons.
+- The decoding rate measures the intervals between the first token and the last token.
+  The delay at the first token begins with the entry of `mini_generate`, after loading
+  the GGUF, and includes the possible restoration. The response time sums up this delay
+  and the decoding intervals. The peak RSS is measured by GNU time for the entire
+  process.
+- The GGUF file is warmed in the Linux page cache. The main measurements also use
+  page cached state files. The SSD control only removes the state file with
+  `posix_fadvise` and checks its absence with `mincore` before each trial. The support
+  is a Micron 2210 NVMe.
+- The identity of the responses is verified byte for byte for each set and each seed.
+  This comparison checks whether the replies are reproducible.
 
-## Restauration d’une séquence
+## Restoration of a sequence
 
-Les valeurs sont des médianes de trois passages. L’écart de débit est
-calculé par rapport au recalcul sur la même demande et la même graine.
-Les prompts comptent 684 à 691 tokens avec le préfixe de 512 et 4 749 à
-4 752 tokens avec le préfixe de 4 096.
+The values are medians of three passages. The throughput difference is calculated in relation
+to the recalculation on the same demand and seed. The prompts contain 684 to 691 tokens
+with the prefix of 512 and 4,749 to 4,752 tokens with the Prefix of 4,096.
 
-| Préfixe | Traitement | Décodage (tok/s) | Écart apparié (tok/s) | Premier token (s) | Réponse (s) | Pic RSS (Mio) | Texte identique au recalcul |
+| Prefix | Treatment | Decoding (tok/s) | Paired difference (tok/s) | First token (s) | Response (s) | Peak RSS (MiB) | Text identical to recalculation |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | Recalcul | 27,41 | — | 2,90 | 7,53 | 1 236 | — |
-| 512 | État brut | 27,17 | −0,12 | 0,92 | 5,59 | 1 199 | 0/3 |
-| 512 | État Zstandard | 27,36 | −0,05 | 0,89 | 5,54 | 1 199 | 0/3 |
-| 4 096 | Recalcul | 26,20 | — | 22,59 | 27,44 | 1 284 | — |
-| 4 096 | État brut | 26,19 | −0,12 | 3,62 | 8,47 | 1 264 | 0/3 |
-| 4 096 | État Zstandard | 25,88 | −0,30 | 3,61 | 8,52 | 1 264 | 0/3 |
+| 512 | Recomputing the prefix | 27.41 | — | 2.90 | 7.53 | 1,236 | — |
+| 512 | Raw state | 27.17 | −0.12 | 0.92 | 5.59 | 1,199 | 0/3 |
+| 512 | Zstandard state | 27.36 | −0.05 | 0.89 | 5.54 | 1,199 | 0/3 |
+| 4,096 | Recomputing the prefix | 26.20 | — | 22.59 | 27.44 | 1,284 | — |
+| 4,096 | Raw state | 26.19 | −0.12 | 3.62 | 8.47 | 1,264 | 0/3 |
+| 4,096 | Zstandard state | 25.88 | −0.30 | 3.61 | 8.52 | 1,264 | 0/3 |
 
-Avec l’état brut, le premier token arrive 1,98 s plus tôt pour 512 tokens
-réutilisés et 18,97 s plus tôt pour 4 096 tokens réutilisés. Une réponse de
-128 tokens se termine environ 1,35× et 3,24× plus vite. Les écarts appariés
-de décodage sur cette série vont de −0,55 à +0,16 tok/s. Les six réponses
-obtenues après décompression sont identiques à celles de la restauration
-brute correspondante.
+With the raw state, the first token arrives 1.98 s earlier for 512 tokens reused and
+18.97 s earlier for 4,096 tokens reused. A 128 token response ends approximately 1.35×
+and 3.24× faster. The matched decoding deviations on this series range from -0.55 to
++0.16 tok/s. The six responses obtained after decompression are identical to those of
+the corresponding uncompressed restore.
 
-## Compression du fichier d’état
+## State file compression
 
-| Préfixe | Fichier brut (Mio) | Fichier Zstandard (Mio) | Espace économisé | Restauration brute en cache de pages (ms) | Restauration Zstandard en cache de pages (ms) |
+| Prefix | Uncompressed file (MiB) | Zstandard file (MiB) | Space saved | Uncompressed restore from page cache (ms) | Zstandard restore from page cache (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 512 | 9,12 | 8,27 | 9,3 % | 3,2 | 12,5 |
-| 4 096 | 27,50 | 25,05 | 8,9 % | 10,7 | 36,5 |
+| 512 | 9.12 | 8.27 | 9.3 % | 3.2 | 12.5 |
+| 4,096 | 27.50 | 25.05 | 8.9 % | 10.7 | 36.5 |
 
-La sauvegarde de contrôle écrit les deux fichiers. Elle prend 22 ms à
-512 tokens et 74 ms à 4 096 tokens en écriture tamponnée. La compression
-elle-même prend respectivement 12 et 43 ms. Les temps de restauration
-incluent la vérification du préfixe et la copie vers l’état du moteur.
+The control backup writes both files. It takes 22 ms at 512 tokens and 74 ms at 4,096
+tokens in buffered writing. The compression itself takes 12 and 43 ms respectively.
+Restore times include checking the prefix and copying to the engine state.
 
-Avec le fichier de 4 096 tokens évincé du cache de pages, la restauration
-médiane depuis le NVMe dure 33,1 ms en brut et 51,0 ms en Zstandard sur
-trois essais par format. Le premier token arrive en 3,62 et 3,63 s. Ce
-test inclut la lecture physique du fichier d’état, avec le GGUF gardé en
-cache de pages.
+With a file of 4,096 tokens removed from the page cache, the median restoration from the
+NVMe lasts 33.1 ms in raw and 51.0 ms in Zstandard on three tests per format. The first
+token arrives in 3.62 and 3.63 s. This test includes the physical reading of the state file, with the GGUF kept in cache of pages.
 
-## Capture du contexte entier
+## Capture the whole context
 
-| Préfixe | Traitement | Décodage (tok/s) | Écart apparié (tok/s) | Premier token (s) | Réponse (s) | Pic RSS (Mio) | Texte identique au recalcul |
+| Prefix | Treatment | Decoding (tok/s) | Paired difference (tok/s) | First token (s) | Response (s) | Peak RSS (MiB) | Text identical to recalculation |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | Contexte brut | 27,81 | +0,48 | 0,93 | 5,50 | 1 199 | 0/3 |
-| 4 096 | Contexte brut | 26,07 | −0,17 | 3,66 | 8,53 | 1 280 | 0/3 |
-| 4 096 | Contexte Zstandard | 26,21 | −0,04 | 3,70 | 8,56 | 1 281 | 0/3 |
+| 512 | Raw context | 27.81 | +0.48 | 0.93 | 5.50 | 1,199 | 0/3 |
+| 4,096 | Raw context | 26.07 | −0.17 | 3.66 | 8.53 | 1,280 | 0/3 |
+| 4,096 | Context Zstandard | 26.21 | −0.04 | 3.70 | 8.56 | 1,281 | 0/3 |
 
-Le contexte brut occupe 11,62 Mio à 512 tokens et 47,47 Mio à
-4 096 tokens. La capture de séquence écarte les cellules déjà masquées
-par la fenêtre glissante. La capture du contexte entier les conserve.
-À la restauration, l’API de contexte range les cellules occupées de
-façon contiguë et remet la tête d’écriture du cache à zéro.
+The raw context occupies 11.62 MiB at 512 tokens and 47.47 MiB at 4,096 tokens. Sequence
+capture removes cells already masked by the sliding-window. Capture of the entire
+context preserves them. At restoration, the context API stores the occupied cells
+contiguously and resets the writing head of the cache to zero.
 
-## Taille du cache KV pendant le décodage
+## Size of KV cache during decoding
 
-Cette série force F16 ou Q4_0 pour les clés et les valeurs dans le
-prototype. Le moteur conserve ses noyaux habituels. Le chemin Q8_0
-bénéficie des noyaux spécialisés du projet. Q4_0 emprunte le chemin
-CPU générique. Les trois formats reconstruisent leur propre état de
-séquence, puis chaque passage restaure le préfixe de 4 096 tokens avant
-de générer. Q4_0 désigne ici le format des clés et des valeurs. Les
-poids du GGUF restent en Q4_K_M dans tous les passages.
+This series forces F16 or Q4_0 for keys and values in the prototype. The engine retains
+its usual cores. The Q8_0 path benefits from the project's specialized kernels. Q4_0
+takes the generic CPU path. The three formats reconstruct their own sequence state, then
+each passage restores the prefix of 4,096 tokens before generating. Q4_0 is the key and
+value format here. The GGUF weights remain in Q4_K_M in all passages.
 
-| Format KV | Décodage (tok/s) | Écart apparié vs Q8_0 | Premier token (s) | Pic RSS (Mio) | État brut (Mio) | Texte identique au Q8_0 |
+| KV format | Decoding (tok/s) | Paired difference vs Q8_0 | First token (s) | Peak RSS (MiB) | Raw state (MiB) | Text identical to Q8_0 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Q8_0 actuel | 26,09 | — | 3,59 | 1 264 | 27,50 | — |
-| F16 | 25,42 | −0,75 tok/s (−2,9 %) | 3,66 | 1 294 | 51,18 | 0/3 |
-| Q4_0 | 22,66 | −3,43 tok/s (−13,2 %) | 7,82 | 1 248 | 14,88 | 0/3 |
+| Current Q8_0 | 26.09 | — | 3.59 | 1,264 | 27.50 | — |
+| F16 | 25.42 | -0.75 tok/s (−2.9 per cent) | 3.66 | 1,294 | 51.18 | 0/3 |
+| Q4_0 | 22.66 | -3.43 tok/s (−13.2%) | 7.82 | 1,248 | 14.88 | 0/3 |
 
-Q4_0 économise 12,62 Mio sur le fichier brut (46 %) et environ 16 Mio
-de pic RSS. Les trois passages ralentissent. Dans le passage de création
-de l’état, le premier token arrive à 39,87 s en Q4_0, contre 22,78 s en
-Q8_0 et 22,99 s en F16. Le réglage Q8_0 actuel est conservé pour ce
-budget de contexte.
+Q4_0 saves 12.62 MiB on the raw file (46%) and about 16 MiB of peak RSS. The three
+passages slow down. In the state creation transition, the first token reaches 39.87 s in
+Q4_0, compared with 22.78 s in Q8_0 and 22.99 s in F16. The current Q8_0 setting is kept
+for this context budget.
 
-## Restauration avec conservation du placement du cache
+## Restoration with conservation of cache placement
 
-Le dernier prototype enregistre les indices physiques des cellules
-occupées et la tête d’écriture de chaque cache d’attention. Il restaure
-les cellules aux mêmes indices. Il conserve ainsi l’ordre de lecture des
-clés et des valeurs attentionnelles après la reprise, y compris dans le
-cache circulaire de la fenêtre glissante. Le format expérimental reste
-lié au même moteur, au même modèle et aux mêmes paramètres de contexte.
+The last prototype records the physical indices of the occupied cells and the writing
+head of each attention cache. It restores the cells to the same clues. It thus retains
+the order of reading the keys and attentive values after recovery, including in the
+circular cache of the sliding-window. The experimental format remains linked to the
+same engine, model and context parameters.
 
-| Préfixe | Décodage recalcul → cache (tok/s) | Écart apparié (tok/s) | Premier token recalcul → cache (s) | Réponse recalcul → cache (s) | Pic RSS recalcul → cache (Mio) | Texte identique |
+| Prefix | Recomputing the prefix decoding → cache (tok/s) | Paired difference (tok/s) | First token recalculation → cache (s) | Answer recalculation → cache (s) | Peak RSS recalculation → cache (MiB) | Text identical |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 27,41 → 28,05 | +0,11 | 2,90 → 0,93 | 7,53 → 5,47 | 1 236 → 1 201 | 3/3 |
-| 4 096 | 26,20 → 25,86 | −0,34 | 22,59 → 3,65 | 27,44 → 8,54 | 1 284 → 1 284 | 3/3 |
+| 512 | 27.41 → 28.05 | +0.11 | 2.90 → 0.93 | 7.53 → 5.47 | 1,236 → 1,201 | 3/3 |
+| 4,096 | 26.20 → 25.86 | −0.34 | 22.59 → 3.65 | 27.44 → 8.54 | 1,284 → 1,284 | 3/3 |
 
-Les écarts appariés vont de −0,36 à +0,89 tok/s à 512 tokens et de
-−0,48 à +0,09 tok/s à 4 096 tokens. Un nouveau passage sans restauration
-pour la première consigne de chaque budget reproduit les deux sorties de
-référence et varie de +0,85 tok/s à 512 et de −0,05 tok/s à 4 096. Le
-fichier brut du prototype occupe respectivement 11,63 et 47,50 Mio.
+The matched variances range from -0.36 to +0.89 tok/s to 512 tokens and from -0.48 to
++0.09 tok/s, to 4,096 tokens. A new unrestored transition for the first set of each
+budget reproduces the two reference outputs and ranges from +0.85 tok/s to 512, and from
+-0.05 tok/s, respectively, to 4,096. The prototype's raw file occupies 11.63 and 47.50
+MiB, respectively.
 
-Depuis le NVMe, le préfixe de 4 096 tokens se restaure en 49,9 ms en
-médiane, contre 19,9 ms lorsque le fichier est en cache de pages. Le
-premier token arrive en 3,67 s et le débit médian est de 25,97 tok/s.
-Les trois sorties sont identiques à celles du recalcul.
+Since the NVMe, the prefix of 4,096 tokens is restored in 49.9 ms in the median,
+compared with 19.9 ms when the file is cached. The first token arrives in 3.67 s and the
+median throughput is 25.97 tok/s. The three outputs are identical to those of the
+recalculation.
 
-## Bilan
+## Review
 
-Le cache de préfixe avec conservation du placement économise près de
-19 secondes avant le premier token à 4 096 tokens réutilisés. Le délai
-de réponse complet baisse de 69 % et le pic RSS médian reste à
-1 284 Mio. Les mesures de décodage varient d’un passage à l’autre.
-Les formats F16 et Q4_0 ralentissent le décodage par rapport au Q8_0
-sur ce document. Zstandard gagne environ 9 % d’espace sur les fichiers
-de séquence mesurés et augmente leur temps de restauration, y compris
-depuis le NVMe testé.
+The prefix cache with placement retention saves almost 19 seconds before the first token
+at 4,096 tokens reused. The full response time drops by 69% and the median peak RSS
+remains at 1,284 MiB. Decoding measures vary from one to another. F16 and Q4_0 formats
+slow down decoding compared to Q8_0 on this document. Zstandard gains about 9% of space
+on measured sequence files and increases their restoration time, including since the
+tested NVMe.
 
-Le bénéfice concerne les sessions qui reprennent un préfixe commun. Les
-tours successifs d’une conversation réutilisent déjà l’état en mémoire.
+The benefit concerns sessions that resume a common prefix. The successive tricks of a
+conversation already reuse the state in memory.
 
-## Essai d’intégration retiré
+## Integration test removed
 
-Une version intermédiaire du chat a testé la restauration locale avec une
-vérification d’intégrité, une identité de modèle et du binaire, et un
-remplacement atomique du fichier. Cette intégration a été retirée. Les
-mesures ci-dessous documentent l’essai.
+An intermediate version of the chat tested local restoration with integrity
+verification, model identity and binary, and atomic replacement of the file. This
+integration has been removed. The measures below document the trial.
 
-La vérification utilise les mêmes consignes, graines, limites, modèle et
-machine que la campagne. Elle compare trois paires par budget avec le
-benchmark de l’application. Les passages de référence désactivent le cache.
-Le fichier d’état a été créé lors d’un premier passage séparé. Les six
-paires produisent exactement le même texte.
+The check uses the same instructions, seeds, limits, model and machine as the campaign.
+It compares three pairs per budget with the application benchmark. The reference
+passages disable the cache. The state file was created during a first separate passage.
+The six pairs produce exactly the same text.
 
-| Préfixe | Premier token sans → avec le cache (s) | Réponse de 128 tokens (s) | Décodage (tok/s) | Écart apparié (tok/s) | Pic RSS (Mio) |
+| Prefix | First token without → with the cache (s) | Response of 128 tokens (s) | Decoding (tok/s) | Paired difference (tok/s) | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 512 | 2,82 → 0,89 | 7,39 → 5,53 | 27,63 → 27,36 | −0,12 | 1 236 → 1 201 |
-| 4 096 | 22,23 → 3,60 | 27,04 → 8,52 | 26,54 → 25,82 | −0,72 | 1 284 → 1 284 |
+| 512 | 2.82 → 0.89 | 7.39 → 5.53 | 27.63 → 27.36 | −0.12 | 1,236 → 1,201 |
+| 4,096 | 22.23 → 3.60 | 27.04 → 8.52 | 26.54 → 25.82 | −0.72 | 1,284 → 1,284 |
 
-Le fichier pèse 11,63 Mio à 512 tokens et 47,50 Mio à 4 096. Le
-gain mesuré sur le document long vient de la lecture du prompt évitée.
-Le débit après le premier token est inférieur de 0,55 à 0,83 tok/s dans
-les trois paires longues de cette série. Le cache persistant a été écarté de l’application.
+The file weighs 11.63 MiB at 512 tokens and 47.50 MiB at 4,096. The gain measured on the
+long document comes from reading the avoided prompt. The throughput after the first token is
+less than 0.55 to 0.83 tok/s in the three long pairs of this series. The persistent
+cache was removed from the application.
 
-Les essais du chat couvrent le redémarrage, `/new`, la poursuite d’une
-conversation, la reprise en terminal ncurses et le retour au calcul normal
-avec un contexte différent ou un fichier corrompu. Le lancement en terminal
-diffère toujours le chargement du moteur, du GGUF et du cache jusqu’à la
-première demande. Un contrôle F16 supplémentaire réutilise 2 048 tokens,
-de 11,30 à 3,45 s avant le premier token, avec les mêmes 32 tokens générés.
+The chat tests cover restarting, `/new`, continuation of a conversation, resumption in
+ncurses terminal and return to normal calculation with a different context or corrupt
+file. The terminal launch always differs the loading of the engine, GGUF and cache until
+the first request. An additional F16 control reuses 2,048 tokens, from 11.30 to 3.45 s
+before the first token, with the same 32 tokens generated.
 
-Les relevés de cette série et les essais d’intégration sont dans
+The readings of this series and the integration tests are in
 `/tmp/mini-prefix-integration.h5JL4u`.
 
-## Reproduction du prototype initial
+## Reproduction of the original prototype
 
-Les sources des prototypes, consignes exactes, sorties, mesures JSONL
-et le diff du sampler de départ sont dans `/tmp/mini-lmcache.ZgQ8vq`.
-Les scripts utilisent un build Ninja natif de la base `f1d9567` avec le
-diff `sampler-start.patch`. Exécuter les commandes depuis un checkout de
-cette base. La compilation du prototype demande les en-têtes et la
-bibliothèque Zstandard.
+The source of the prototypes, exact instructions, outputs, JSONL measurements and the
+diff of the original sampler are in `/tmp/mini-lmcache.ZgQ8vq`. The scripts use a native
+Ninja build from the `f1d9567` base with the `sampler-start.patch` diff. Run commands
+from a checkout of this database. The compilation of the prototype requires the headers
+and the Zstandard library.
 
 ```sh
-cmake --build build --target mini-inference-bench -j 4
+cmake --build build --target LFM3ngine-bench -j 4
 study=/tmp/mini-lmcache.ZgQ8vq
 python3 "$study/build_probe.py" "$study"
 cp "$study/bench" "$study/bench-full"

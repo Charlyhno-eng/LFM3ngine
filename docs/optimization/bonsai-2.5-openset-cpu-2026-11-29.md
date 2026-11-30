@@ -1,45 +1,38 @@
-# OpenSet LLM sur Ternary Bonsaï 2.5 27B
+# OpenSet LLM on Ternary Bonsaï 2.5 27B
 
-## Modèle et moteurs
+## Model and engines
 
-Le test utilise le fichier local `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`
-de 5 993 834 848 octets. Le chargeur de Mini Inference échoue sur
-`output.weight` avec `invalid ggml type 143`. Ce type correspond au
-format PTQ1_0 de PrismML. [Fiche du modèle et formats GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF)
+The test uses the local `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` file of 5,993,834,848
+bytes. The LFM3ngine loader fails on `output.weight` with `invalid ggml type 143`.
+This type corresponds to PrismML PTQ1_0 format. [Model sheet and GGUF formats](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF)
 
-Les moteurs qui acceptent le fichier sont OpenSet `d47281c` avec
-ses dix correctifs, PrismML `e3de715` sans ces correctifs et le
-binaire CPU officiel de PrismML `prism-b12232-f702476`. Les deux
-premiers sont compilés en Release natif, GCC 13.3, avec les mêmes
-options CMake. Le binaire officiel est compilé avec GCC 11.4 et
-sélectionne son module CPU au lancement. Le témoin à révision
-identique permet de mesurer l’effet de l’ensemble des correctifs.
-[OpenSet](https://github.com/opensetlabs/openset-llm/tree/d47281c2c63a0c95e807def18d93d6279da15aca) ·
-[Révision PrismML épinglée](https://github.com/PrismML-Eng/llama.cpp/tree/e3de715222b2667c54a267441159a5729f11155e) ·
-[Version PrismML récente](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b12232-f702476)
+The engines that accept the file are OpenSet `d47281c` with its ten patches, PrismML
+`e3de715` without these fixes and the official CPU binary of PrismML
+`prism-b12232-f702476`. The first two are compiled in Native Release, GCC 13.3, with the
+same CMake options. The official binary is compiled with GCC 11.4 and selects its CPU
+module at launch. Using the same revision lets us measure the effect of all
+patches.
+[OpenSet](https://github.com/opensetlabs/openset-llm/tree/d47281c2c63a0c95e807def18d93d6279da15aca)
+· [Review PrismML pinned](https://github.com/PrismML-Eng/llama.cpp/tree/e3de715222b2667c54a267441159a5729f11155e)
+· [Recent PrismML version](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b12232-f702476)
 
-## Protocole
+## Benchmark setup
 
-Intel Core i7-1195G7 sur secteur, 4 cœurs et 8 threads matériels,
-AVX-512 VNNI et VBMI, 15 Gio de RAM utilisables sous Linux. Chaque
-serveur local tourne seul, sans GPU, à quatre threads pour la lecture
-de la question et la génération. Il utilise un contexte de
-4 096 tokens avec cache K/V F16, Flash Attention et un seul slot.
-Le test décode avec température 0 en mode chat sans raisonnement.
-Le cache de préfixe entre les requêtes est désactivé. Une courte
-requête de chauffe par lancement est exclue des mesures.
+Intel Core i7-1195G7 on mains, 4 cores and 8 hardware threads, AVX-512 VNNI and VBMI, 15
+GiB of RAM usable on Linux. Each local server runs alone, without GPU, with four threads
+for reading the question and generation. It uses a context of 4,096 tokens with K/V F16
+cache, Flash Attention and a single slot. The test decodes with temperature 0 in chat
+mode without reasoning. The prefix cache between queries is disabled. A short heat
+request per launch is excluded from the measurements.
 
-Les demandes portent sur le cache de pages Linux, l’ouverture d’un
-récit martien et une fonction Python qui récupère atomiquement une
-tâche SQLite. Le serveur reçoit respectivement 53, 64 et 60 tokens.
-Les réponses sont plafonnées à 64 tokens. Le débit de génération
-vient du champ `timings.predicted_per_second` de l’API locale. Le
-débit de préremplissage vient de `timings.prompt_per_second`. Le
-temps total est la durée HTTP après démarrage du serveur. Le maximum
-RSS provient de `VmHWM` et inclut les pages mappées résidentes.
+The requests relate to the Linux page cache, the opening of a Martian story and a Python
+function that retrieves an atomic SQLite task. The server receives 53, 64 and 60 tokens
+respectively. The responses are capped at 64 tokens. The generation rate comes from the
+`timings.predicted_per_second` field of the local API. The pre-filling rate comes from
+`timings.prompt_per_second`. The total time is the HTTP duration after starting the
+server. The maximum RSS comes from `VmHWM` and includes the resident map pages.
 
-Configuration commune, pour chaque binaire et le GGUF sans tête de
-prédiction multitoken (MTP).
+Common configuration, for each binary and GGUF without multitoken prediction head (MTP).
 
 ```sh
 llama-server -m "$model" -ngl 0 -t 4 -tb 4 -c 4096 -b 2048 -ub 256 -np 1 \
@@ -48,91 +41,84 @@ llama-server -m "$model" -ngl 0 -t 4 -tb 4 -c 4096 -b 2048 -ub 256 -np 1 \
   --host 127.0.0.1 --port 18761
 ```
 
-Les requêtes `POST /v1/chat/completions` utilisent `temperature: 0`,
-`seed: 2026`, `max_tokens: 64`, `cache_prompt: false` et
-`chat_template_kwargs.enable_thinking: false`. Pour OpenSet,
-`LLAMA_RESUME=0` désactive la reprise des états depuis le disque.
+`POST /v1/chat/completions` requests use `temperature: 0`, `seed: 2026`, `max_tokens: 64`, `cache_prompt: false` and `chat_template_kwargs.enable_thinking: false`. For
+OpenSet, `LLAMA_RESUME=0` disables state recovery from disk.
 
-<details>
-<summary>Demandes exactes</summary>
+<details> <summary>Exact requests</summary>
 
-- Explique à un développeur débutant comment fonctionne le cache de pages sous Linux. Donne un exemple concret qui distingue mémoire disponible et mémoire libre, puis dis comment interpréter la sortie de free -h.
-- Écris le début d'un récit de science-fiction en français. Dans une station martienne, une technicienne découvre que les prévisions météo ont été écrites à la main. Construis la scène avec des détails concrets et un bref dialogue.
-- Write a Python function using sqlite3 that claims the oldest queued job from a jobs table with id, status, and created_at columns. Show how to make claiming atomic across workers, and explain what your function returns when no jobs are queued.
+- Explains to a beginner developer how the page cache works on Linux. Gives a concrete
+  example that distinguishes available memory and free memory, then tell how to
+  interpret the release of free -h.
+- Write the beginning of a science fiction story in French. In a Martian station, a
+  technician discovers that the weather forecasts have been written by hand. Build the
+  scene with concrete details and a brief dialogue.
+- Write a Python function using sqlite3 that claims the oldest tailed job from a jobs
+  table with id, status, and created_at columns. Show how to make claiming atomic across
+  workers, and explain what your function returns when no jobs are tailed.
 
 </details>
 
-## Décodage standard sur le GGUF local
+## Standard decoding on the local GGUF
 
-Une passe par moteur sur chacune des trois demandes. Les neuf
-réponses atteignent 64 tokens et aucune des requêtes chronométrées
-ne réutilise de préfixe. Toutes les colonnes donnent des médianes.
+One engine pass on each of the three requests. The nine responses reach 64 tokens and
+none of the timed queries reuse prefixes. All columns give medians.
 
-| Moteur | Décodage | Préremplissage | Durée HTTP | RSS max | Prêt après |
+| Engine | Decoding | Pre-filled | HTTP duration | max RSS | Ready after |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| PrismML `e3de715` | 1,04 tok/s | 1,26 tok/s | 107,90 s | 6,29 Gio | 3,55 s |
-| PrismML `f702476` | 2,30 tok/s | 2,93 tok/s | 47,91 s | 6,29 Gio | 1,86 s |
-| OpenSet `d47281c` | 4,31 tok/s | 18,69 tok/s | 17,88 s | 6,61 Gio | 16,31 s |
+| PrismML `e3de715` | 1.04 tok/s | 1.26 tok/s | 107.90 s | 6.29 GiB | 3.55 s |
+| PrismML `f702476` | 2.30 tok/s | 2.93 tok/s | 47.91 s | 6.29 GiB | 1.86 s |
+| OpenSet `d47281c` | 4.31 tok/s | 18.69 tok/s | 17.88 s | 6.61 GiB | 16.31 s |
 
-L’écart de débit médian apparié atteint **+313,8 %** face au même
-fork sans correctifs (+302,7 à +314,4 %) et **+87,7 %** face à la
-version PrismML récente (+83,3 à +88,1 %). Face à la version récente,
-le préremplissage gagne +542,1 % en apparié et la durée HTTP baisse
-de 62,5 %. Le pic RSS augmente de 336 Mio. OpenSet reconditionne
-les poids au démarrage et retient 6,17 Gio de mémoire anonyme après
-une réponse, contre 0,70 Gio pour PrismML récent, qui conserve
-surtout des pages du fichier mappé.
+The paired median throughput difference is **+313.8 %** compared to the same fork without
+patches (+302.7 to +314.4 %) and **+87.7 %** compared to the recent PrismML version
+(+83.3 to +88.1%). Compared to the recent version, pre-filling gains +542.1% in paired
+and the HTTP duration decreases by 62.5%. The peak RSS increases by 336 MiB. OpenSet
+reconditions weights at startup and retains 6.17 GiB of anonymous memory after response,
+compared with 0.70 GiB for recent PrismML, which mainly keeps pages from the mapped
+file.
 
-Le texte décodé est identique octet pour octet pour une demande sur
-trois face au fork de départ et pour deux sur trois face au binaire
-récent. Le protocole mesure le débit, sans évaluation de la qualité.
+The decoded text is identical byte for one request on three facing the starting fork and
+for two out of three facing the recent binary. The protocol measures the throughput,
+without quality evaluation.
 
-| Demande | PrismML `e3de715` (tok/s) | PrismML `f702476` (tok/s) | OpenSet (tok/s) | Écart face à `f702476` |
+| Request | PrismML `e3de715` (tok/s) | PrismML `f702476` (tok/s) | OpenSet (tok/s) | Variance against `f702476` |
 | --- | ---: | ---: | ---: | ---: |
-| Cache de pages Linux | 1,04 | 2,29 | 4,19 | +83,3 % |
-| Récit martien | 1,04 | 2,30 | 4,31 | +87,7 % |
-| File de tâches SQLite | 1,04 | 2,30 | 4,32 | +88,1 % |
+| Linux Page Cache | 1.04 | 2.29 | 4.19 | +83.3 % |
+| Martian story | 1.04 | 2.30 | 4.31 | +87.7 % |
+| SQLite Task Queue | 1.04 | 2.30 | 4.32 | +88.1 % |
 
-## Prédiction multitoken sur le même modèle de base
+## Multitoken prediction on the same basic model
 
-Le GGUF local ne contient pas de tête MTP. Le GGUF officiel
-`Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` a été reconstruit sous
-`/tmp` avec les 851 tenseurs du fichier local et les 15 tenseurs de
-la tête officielle. Les poids de base sont identiques octet pour
-octet. Le SHA-256 de l’ensemble correspond au fichier publié
-(`e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431`).
-[Variante MTP publiée par PrismML](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/blob/28a7093cc25bc151cc2b284c5570f12ce343fdcf/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf)
+The local GGUF does not contain an MTP head. The official GGUF
+`Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` was rebuilt under `/tmp` with the 851 tensors
+of the local file and the 15 tensors from the official head. The base weights are identical
+byte for byte. The SHA-256 of the set corresponds to the published file (`e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431`).
+[PrismML MTP variant](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/blob/28a7093cc25bc151cc2b284c5570f12ce343fdcf/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf)
 
-Les deux configurations utilisent ce même fichier. La première
-garde le décodage standard. La seconde applique les paramètres
-`serve` d’OpenSet, avec `--spec-type draft-mtp`, trois tokens
-proposés à chaque étape et son vocabulaire de proposition de 65 536
-tokens. Le moteur vérifie les propositions avant de les accepter.
-[Paramètres de lancement OpenSet](https://github.com/opensetlabs/openset-llm/blob/d47281c2c63a0c95e807def18d93d6279da15aca/serve)
+Both configurations use the same file. The first keeps the standard decoding. The second
+applies the `serve` parameters of OpenSet, with `--spec-type draft-mtp`, three tokens
+offered at each step and its proposal vocabulary of 65,536 tokens. The engine checks
+proposals before accepting them. [OpenSet launch settings](https://github.com/opensetlabs/openset-llm/blob/d47281c2c63a0c95e807def18d93d6279da15aca/serve)
 
-Deux passes en ordre inversé donnent six paires de 64 tokens.
-Les débits par demande sont des médianes, comme les écarts relatifs
-entre demandes appariées.
+Two reverse-order passes give six pairs of 64 tokens. Throughput rates per request are
+medians, such as relative differences between matched requests.
 
-| Demande | MTP désactivée | MTP activée | Gain apparié | Propositions acceptées |
+| Request | MTP disabled | MTP enabled | Paired gain | Proposals accepted |
 | --- | ---: | ---: | ---: | ---: |
-| Cache de pages Linux | 4,23 tok/s | 6,05 tok/s | +43,4 % | 35,9 % |
-| Récit martien | 4,25 tok/s | 4,99 tok/s | +17,5 % | 23,9 % |
-| File de tâches SQLite | 4,29 tok/s | 9,47 tok/s | +120,7 % | 76,8 % |
-| Ensemble | 4,29 tok/s | 6,05 tok/s | +43,4 % | — |
+| Linux Page Cache | 4.23 tok/s | 6.05 tok/s | +43.4 % | 35.9 % |
+| Martian story | 4.25 tok/s | 4.99 tok/s | +17.5 % | 23.9 % |
+| SQLite Task Queue | 4.29 tok/s | 9.47 tok/s | +120.7 % | 76.8 % |
+| Together | 4.29 tok/s | 6.05 tok/s | +43.4 % | — |
 
-Les six paires gagnent entre +13,3 et +125,6 %. La durée HTTP médiane
-passe de 18,10 à 13,43 s et le pic RSS de 6,61 à 7,37 Gio.
-Quatre des six paires rendent le même texte octet pour octet. Les
-deux différences concernent le récit. Aucun des processus testés
-n’a de pages en swap au relevé effectué après chaque réponse.
+The six pairs gain between +13.3 and +125.6 per cent. The median HTTP duration increases
+from 18.10 to 13.43 s and the peak RSS from 6.61 to 7.37 GiB. Four of the six pairs
+render the same text byte for byte. The two differences relate to the narrative. None of
+the processes tested from swap pages to the survey performed after each response.
 
-## Portée pour Mini Inference
+## Scope for LFM3ngine
 
-OpenSet exploite ici des noyaux CPU qui réorganisent et décodent
-les poids ternaires PTQ1_0, avec un gain supplémentaire quand le
-modèle fournit une tête MTP. LFM3 utilise des poids Q4_K et Q6_K et
-son GGUF est dépourvu de tête MTP. Les modifications de code de cet
-essai restent dans les builds de benchmark isolés sous `/tmp`.
-[Noyau PTQ1_0 d’OpenSet](https://github.com/opensetlabs/openset-llm/blob/d47281c2c63a0c95e807def18d93d6279da15aca/kernels/ptq1-fast.inc) ·
-[Mesures précédentes sur LFM3](lfm3-openset-comparison-2026-11-29.md)
+OpenSet operates CPU kernels here that reorganize and decode PTQ1_0 ternary weights,
+with an additional gain when the model provides an MTP head. LFM3 uses Q4_K and Q6_K
+weights and its GGUF has no MTP head. Code changes in this trial remain in benchmark
+build isolated under `/tmp`. [Core PTQ1_0 d](https://github.com/opensetlabs/openset-llm/blob/d47281c2c63a0c95e807def18d93d6279da15aca/kernels/ptq1-fast.inc)
+· [Previous measures on LFM3](lfm3-openset-comparison-2026-11-29.md)

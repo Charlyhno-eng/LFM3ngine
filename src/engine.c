@@ -5,6 +5,9 @@
 #endif
 #include "engine.h"
 #include "backend/lfm_chat_sampler.h"
+#ifdef MINI_CPU_Q8_ATTENTION
+#include "backend/lfm3_short_decode.h"
+#endif
 #ifdef MINI_CPU_FAST_OUTPUT
 #include "backend/lfm3_output.h"
 #endif
@@ -27,13 +30,21 @@
 
 enum {
     LFM3_PREFILL_BATCH = 512, RECLAIM_PREFILL_TOKENS = 128,
+    LFM3_SHORT_DECODE_CONTEXT = 1024,
     FRAME_SIZE = 32, SYSTEM_SIZE = 96, MAX_AUTO_THREADS = 4,
     THINK_LIMIT = 256,
     CHAT_SEQUENCE = 0, GENERATION_SEQUENCE = 1,
 };
 
 #ifdef MINI_CPU_MAPPED_BUFFERS
-void mini_discard_compute_scratch(struct llama_context *context);
+ggml_backend_sched_t mini_llama_get_scheduler(struct llama_context *context);
+void mini_discard_cpu_sched_buffers(ggml_backend_sched_t scheduler);
+
+static void discard_compute_scratch(struct llama_context *context)
+{
+    // After synchronization, the arena contains only temporary graph tensors.
+    mini_discard_cpu_sched_buffers(mini_llama_get_scheduler(context));
+}
 #endif
 
 static const char system_message[] =
@@ -383,7 +394,7 @@ void mini_reset(MiniEngine *engine)
 {
     llama_synchronize(engine->context);
 #ifdef MINI_CPU_MAPPED_BUFFERS
-    mini_discard_compute_scratch(engine->context);
+    discard_compute_scratch(engine->context);
 #endif
     llama_memory_clear(llama_get_memory(engine->context), true);
     engine->position = 0;
@@ -407,6 +418,9 @@ static bool decode(MiniEngine *engine, llama_token *tokens, int count,
         sequences[i] = &sequence;
         logits[i] = i >= count - output_count;
     }
+#ifdef MINI_CPU_Q8_ATTENTION
+    mini_cpu_set_short_decode(engine->pool, position + count <= LFM3_SHORT_DECODE_CONTEXT);
+#endif
     return llama_decode(engine->context, batch) == 0;
 }
 
@@ -551,7 +565,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
 #ifdef MINI_CPU_MAPPED_BUFFERS
     if (prompt_count >= RECLAIM_PREFILL_TOKENS &&
         llama_n_ubatch(engine->context) >= RECLAIM_PREFILL_TOKENS) {
-        mini_discard_compute_scratch(engine->context);
+        discard_compute_scratch(engine->context);
     }
 #endif
     llama_memory_t memory = llama_get_memory(engine->context);

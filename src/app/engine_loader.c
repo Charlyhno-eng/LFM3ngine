@@ -11,7 +11,7 @@ static const MiniEngineApi *api;
 
 static bool load_engine(const char **error)
 {
-    static const char module[] = "mini-inference-engine.so";
+    static const char module[] = "LFM3ngine-engine.so";
     char path[PATH_MAX];
     const ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
     if (length <= 0 || (size_t)length == sizeof(path) - 1) {
@@ -28,7 +28,7 @@ static bool load_engine(const char **error)
 
     void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
-        *error = "Cannot open mini-inference-engine.so beside mini-inference.";
+        *error = "Cannot open LFM3ngine-engine.so beside LFM3ngine.";
         return false;
     }
     api = dlsym(handle, "mini_engine_api_v3");

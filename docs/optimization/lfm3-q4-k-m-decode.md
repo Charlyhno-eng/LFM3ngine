@@ -72,7 +72,7 @@ attribute the remaining decode time.
 
 ## Initial four-thread CPU tuning
 
-The reference was the original `build-gtk-verified/mini-inference-bench`
+The reference was the original benchmark executable from `build-gtk-verified`
 with its automatic two threads. The updated executable used its automatic
 four. Each workload used three alternating pairs. Time to the first token
 starts at question submission after opening the model. Decode throughput

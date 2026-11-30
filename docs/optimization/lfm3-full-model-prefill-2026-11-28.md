@@ -9,7 +9,7 @@ prompt batch can take longer to complete after cancellation.
 
 ## Conditions
 
-All inference runs used LFM3 1.7B Q4_K_M in `mini-inference-bench` on the
+All inference runs used LFM3 1.7B Q4_K_M in `LFM3ngine-bench` on the
 i7-1195G7 with a warm GGUF, four decode threads, a 4,096-token F16 context,
 and the normal sampler with seed 2026. The laptop was on AC with the balanced
 profile. Builds used native GCC 13.3 Release and llama.cpp b11960, with file
@@ -87,17 +87,17 @@ prompt produced the same first 16 tokens for both batch sizes. Text differed
 in the other comparisons at the same seed. Changing batch boundaries can
 change floating-point rounding during prompt processing.
 
-To reproduce the comparison, build `mini-inference-bench` with each value of
+To reproduce the comparison, build `LFM3ngine-bench` with each value of
 `LFM3_PREFILL_BATCH` in `src/engine.c`. Run each build with the same prompts
 and record the benchmark's first-token and throughput metrics plus peak RSS
 from GNU `time`.
 
 ```sh
-model=/home/charly/Documents/Autres/IA-models/LFM3-1.7B-Q4_K_M.gguf
+model=/path/to/LFM3-1.7B-Q4_K_M.gguf
 question=$(printf '%s\n\n%s\n\n%s' \
   'Write a detailed onboarding guide from the architecture and usage notes below. Explain how to test recovery after a failed model load, how to stream replies, and how to interpret the benchmark.' \
   "$(cat docs/architecture.md)" "$(cat docs/linux.md)")
-/usr/bin/time -f 'Peak RSS %M KiB' ./build/mini-inference-bench \
+/usr/bin/time -f 'Peak RSS %M KiB' ./build/LFM3ngine-bench \
   --model "$model" --context 4096 --threads 4 --seed 2026 --max-tokens 16 \
   --prompt "$question"
 ```

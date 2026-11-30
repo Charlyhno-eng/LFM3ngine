@@ -1,127 +1,112 @@
-# Présélection du vocabulaire LFM3 et traitement du cache d’attention
+# LFM3 vocabulary shortlisting and attention cache
 
-Le comparatif part de la version `f1d9567`, avec une projection à 2 bits
-par blocs de 256 poids. Elle présélectionne 2 048 tokens du vocabulaire
-et recalcule leurs scores avec les poids Q6_K.
+The comparison starts from the `f1d9567` version, with a 2-bit projection in 256-weight
+blocks. It presets 2,048 tokens of vocabulary and recalculates their scores with Q6_K
+weights.
 
-## Protocole
+## Benchmark setup
 
-Les essais utilisent le GGUF LFM3 1.7B Q4_K_M sur l’Intel Core i7-1195G7
-sous Linux, sur secteur. Les binaires utilisent llama.cpp b11960 et GCC
-13.3 en Release avec les instructions natives. Le benchmark génère des
-réponses naturelles à quatre threads avec le sampler par défaut et les
-pages du GGUF en cache. Les mesures sont séquentielles. Le benchmark
-mesure le débit après le premier token. GNU `time` mesure le temps
-total et le pic de mémoire résidente. Les sorties sont comparées par
-SHA-256 pour chaque consigne et graine.
+Trials use the GGUF LFM3 1.7B Q4_K_M on the Intel Core i7-1195G7 on Linux, on the
+sector. Binaries use llama.cpp b11960 and GCC 13.3 in Release with native instructions.
+The benchmark generates natural four thread responses with the default sampler and
+cached GGUF pages. The measurements are sequential. The benchmark measures the throughput
+after the first token. GNU `time` measures total time and the resident memory peak.
+Outputs are compared by SHA-256 for each set and seed.
 
-## Tables de produits pour la projection à 2 bits
+## 2-bit projection product tables
 
-Chaque position de l’activation est utilisée pour les 128 000 entrées du
-vocabulaire. Le prototype précalcule les sommes possibles pour chaque
-groupe de quatre valeurs d’activation, puis traite 16 entrées du
-vocabulaire en parallèle avec AVX-512 VBMI et VNNI. Il conserve les
-niveaux et les facteurs d’échelle de la projection à 2 bits ainsi que
-les 2 048 candidats vérifiés en Q6_K. Il utilise une table supplémentaire
-pour les sommes qui dépassent un octet. Les 16 384 produits scalaires
-entiers testés correspondent au calcul de référence, y compris pour les
-activations extrêmes. L’ordre des opérations flottantes change.
+Each activation position is used for the 128,000 entries in the vocabulary. The
+prototype precalculates the possible amounts for each group of four activation values,
+then processes 16 vocabulary entries in parallel with AVX-512 VBMI and VNNI. It
+maintains the levels and scale factors of the 2-bit projection as well as the 2,048
+candidates verified in Q6_K. It uses an additional table for amounts that exceed one
+byte. The 16,384 entire scalar products tested correspond to the reference calculation,
+including for extreme activations. The order of floating operations changes.
 
-Un premier essai à 112 tokens donne +1,41 % en médiane sur trois
-consignes (+1,06 % à +1,53 %). Le profilage sur l’explication Linux
-mesure 2,75 → 2,61 ms par étape pour le calcul approché et la sélection.
-Sur six réponses de 192 tokens, le gain médian du prototype descend
-à +0,55 %, avec des variations de −11,09 % à +7,53 %. Les neuf paires
-donnent les mêmes réponses.
+A first trial at 112 tokens gives +1.41% in the median on three instructions (+1.06 % to
++1.53%). The profiling on the Linux explanation measures 2.75 → 2.61 ms per step for the
+approximate calculation and selection. Of six responses of 192 tokens, the median gain
+of the prototype goes down to +0.55%, with variations from -11.09 % to +7.53%. The nine
+pairs give the same answers.
 
-La version compilée dans le dépôt a fait l’objet de six autres paires
-au contexte par défaut de 4 096 tokens. Chaque réponse compte 192
-tokens. L’ordre des binaires alterne d’une consigne à l’autre.
+The version compiled in the repository has been subjected to six other pairs in the
+default context of 4,096 tokens. Each response counts 192 tokens. The order of binary
+alternates from one set to another.
 
-| Réponse | Référence, tok/s | Table de produits, tok/s | Variation |
+| Answer | Reference, tok/s | Table of products, tok/s | Change |
 | --- | ---: | ---: | ---: |
-| Éviction des pages mémoire sous Linux | 27,63 | 26,86 | −2,79 % |
-| Récit de l’horlogère et du phare | 27,71 | 27,50 | −0,76 % |
-| File de tâches Python et SQLite | 25,11 | 29,11 | +15,93 % |
-| Diagnostic des pertes de chaleur d’une maison | 30,94 | 26,99 | −12,77 % |
-| Tampon circulaire en C11 | 24,94 | 28,42 | +13,95 % |
-| Récit en espagnol sur la récupération d’eau | 28,26 | 28,14 | −0,42 % |
+| Eviction of memory pages under Linux | 27.63 | 26.86 | −2.79 % |
+| Watchmaker and Lighthouse Story | 27.71 | 27.50 | −0.76 % |
+| Python and SQLite Task Queue | 25.11 | 29.11 | +15.93 % |
+| Diagnosis of heat loss in a house | 30.94 | 26.99 | −12.77 % |
+| Ring buffer in C11 | 24.94 | 28.42 | +13.95 % |
+| Spanish story on water recovery | 28.26 | 28.14 | −0.42 % |
 
-Les six textes correspondent à l’octet près. Le débit apparié médian
-baisse de 0,59 % et le temps total augmente de 0,38 %. Le pic de
-mémoire résidente reste à moins de 0,1 Mio de la référence. Le débit de
-la référence varie fortement entre passages. Deux réponses prolongées
-à 320 tokens donnent 28,65 → 28,75 tok/s pour le récit (+0,35 %) et
-28,01 → 28,33 tok/s pour le code (+1,14 %), avec les mêmes textes.
-La table de produits est écartée au vu de la dispersion des mesures.
+The six output pairs match byte for byte. The median matched rate decreases by 0.59%
+and the total time increases by 0.38%. The resident memory peak remains less than 0.1
+MiB of the reference. The reference rate varies greatly between passages. Two responses
+extended to 320 tokens give 28.65 → 28.75 tok/s for the narrative (+0.35%) and 28.01 →
+28.33 tok/s for code (+1.14 %), with the same texts. The product table is discarded in
+view of the dispersion of the measurements.
 
-## Projection à 1 bit
+## Projection at 1 bit
 
-La variante à 1 bit représente le signe de chaque poids et ajuste
-l’amplitude à la moyenne des valeurs absolues du bloc. La projection
-occupe 33,20 Mio au lieu de 64,45 Mio. La variante avec accumulation SIMD
-sur 512 bits conserve 2 048 candidats et économise environ 31 Mio de
-mémoire résidente. Le profilage sur l’explication Linux mesure 1,28 ms
-par étape pour le calcul approché et la sélection, contre 2,49 ms pour
-la référence. Sur trois réponses de 128 tokens, elle donne les résultats
-suivants.
+The 1 bit variant represents the sign of each weight and adjusts the amplitude to the
+average of the absolute values of the block. The projection occupies 33.20 MiB instead
+of 64.45 MiB. The variant with SIMD accumulation over 512 bits retains 2,048 candidates
+and saves about 31 MiB of resident memory. The profiling on the Linux explanation
+measures 1.28 ms per step for the calculation approach and selection, compared to 2.49
+ms for the reference. On three 128 token responses, it gives the following results.
 
-| Réponse | Référence, tok/s | Projection à 1 bit, tok/s | Variation |
+| Answer | Reference, tok/s | Projection at 1 bit, tok/s | Change |
 | --- | ---: | ---: | ---: |
-| Éviction des pages mémoire sous Linux | 26,33 | 27,39 | +4,03 % |
-| Récit de l’horlogère et du phare | 27,11 | 28,78 | +6,16 % |
-| File de tâches Python et SQLite | 27,96 | 28,07 | +0,39 % |
+| Eviction of memory pages under Linux | 26.33 | 27.39 | +4.03 % |
+| Watchmaker and Lighthouse Story | 27.11 | 28.78 | +6.16 % |
+| Python and SQLite Task Queue | 27.96 | 28.07 | +0.39 % |
 
-Les réponses correspondent à l’octet près. Pour vérifier la couverture
-au-delà du texte échantillonné, le benchmark instrumenté a calculé les
-128 000 scores Q6_K à chaque étape de trois réponses de 64 tokens. Il
-compare les tokens les mieux classés par ces scores avec les candidats
-retenus par la projection avant la pénalité de répétition. Le passage à
-1 bit écarte davantage de candidats bien classés, y compris en recalculant
-jusqu’à trois fois plus de scores Q6_K. La projection à 1 bit et les
-formats mixtes sont écartés.
+The answers correspond to byte for byte. To check the coverage beyond the text
+sampled, the benchmark instrumented calculated the 128,000 Q6_K scores at each step of
+three 64-token responses. It compares the top-ranked tokens with the candidates selected
+by the projection before the repeat penalty. The transition to 1 bit excludes more well
+ranked candidates, including by recalculating up to three times as many Q6_K scores. The
+1-bit projection and mixed formats are discarded.
 
-| Présélection | Candidats vérifiés en Q6_K | Top 1 écartés sur 192 | Top 50 écartés sur 9 600 | Top 114 écartés sur 21 888 |
+| Pre-selection | Candidates checked in Q6_K | Top 1 out of 192 | Top 50 out of 9,600 | Top 114 out of 21,888 |
 | --- | ---: | ---: | ---: | ---: |
-| Référence à 2 bits | 2 048 | 0 | 0 | 28 |
-| 1 bit | 2 048 | 0 | 82 | 699 |
-| 1 bit | 4 096 | 0 | 25 | 234 |
-| 1 bit | 6 144 | 0 | 10 | 110 |
-| 2 bits sur les quatre premiers blocs, 1 bit sur les suivants | 2 048 | 0 | 7 | 109 |
-| 1 bit sur les quatre premiers blocs, 2 bits sur les suivants | 2 048 | 0 | 28 | 292 |
+| 2-bit reference | 2,048 | 0 | 0 | 28 |
+| 1 bit | 2,048 | 0 | 82 | 699 |
+| 1 bit | 4,096 | 0 | 25 | 234 |
+| 1 bit | 6,144 | 0 | 10 | 110 |
+| 2 bits on the first four blocks, 1 bit on the next | 2,048 | 0 | 7 | 109 |
+| 1 bit on the first four blocks, 2 bits on the next | 2,048 | 0 | 28 | 292 |
 
-## Conversations avec cache Q8_0
+## Conversations with cache Q8_0
 
-Le prototype accumule les valeurs de 32 positions du cache dans des
-registres SIMD. Les essais utilisent un budget de 8 192 tokens et des
-questions sur les documents du projet. Chaque réponse génère 192
-tokens. Les trois paires correspondent à l’octet près.
+The prototype accumulates the values of 32 cache positions in SIMD registers. Trials use
+a budget of 8,192 tokens and questions about project documents. Each response generates
+192 tokens. The three pairs correspond to byte for byte.
 
-| Réponse | Référence, tok/s | Accumulation par 32 positions, tok/s | Variation |
+| Answer | Reference, tok/s | Accumulation by 32 positions, tok/s | Change |
 | --- | ---: | ---: | ---: |
-| Guide de prise en main | 27,13 | 26,99 | −0,52 % |
-| Analyse des optimisations CPU | 25,26 | 25,17 | −0,36 % |
-| Guide de diagnostic | 26,21 | 26,14 | −0,27 % |
+| Handheld Guide | 27.13 | 26.99 | −0.52 % |
+| Analysis of CPU optimizations | 25.26 | 25.17 | −0.36 % |
+| Diagnostic guide | 26.21 | 26.14 | −0.27 % |
 
-Le prototype est écarté. Sur ces trois paires, le temps total varie
-de +0,08 à +0,76 s et le pic de mémoire résidente varie de −0,39 à
-−0,01 Mio.
+The prototype is discarded. Of these three pairs, the total time ranges from +0.08 to
++0.76 s and the resident memory peak varies from -0.39 to -0.01 MiB.
 
-## Autres essais de projection
+## Other projection tests
 
-| Variante | Écart apparié médian | Décision |
+| Variant | Median paired deviation | Decision |
 | --- | ---: | --- |
-| Présélection à 1 bit, puis rescorage à 2 bits de 8 192 candidats | +0,43 % sur trois paires | Écartée |
-| Projection à 1 bit par blocs de 128 poids, 4 096 candidats | −0,33 % sur trois paires | Écartée |
-| Réduction SIMD plus courte des sommes entières | +0,44 % sur six paires | Écartée, variations de −7,15 % à +6,56 % |
-| Réduction SIMD et activations alignées | +0,62 % sur six paires | Écartée, variations de −7,51 % à +19,31 % |
+| Pre-selection at 1 bit, then 2-bit rescoring of 8,192 candidates | +0.43% on three pairs | Dropped |
+| Projection at 1 bit per 128-weight blocks, 4,096 candidates | -0.33% on three pairs | Dropped |
+| Shorter SIMD reduction of whole sums | +0.44% out of six pairs | Differenced from -7.15% to +6.56% |
+| SIMD reduction and aligned activations | +0.62% of six pairs | Differenced from -7.51% to +19.31 per cent |
 
-Les essais à trois paires utilisent 112 tokens par réponse. Les essais
-à six paires en utilisent 192. Tous reproduisent le texte de leur
-référence. La table de produits, les formats à 1 bit et l’accumulation du
-cache d’attention restent des prototypes. Les deux gains précédents,
-la projection du vocabulaire à 2 bits et les blocs de 256 poids, restent
-activés avec la commande de base.
+The three-pair tests use 112 tokens per response. Six-pair trials use 192. All reproduce
+the text of their reference. The product table, the 1-bit formats and the accumulation
+of the attention cache remain prototypes. The two previous wins, the 2-bit vocabulary
+projection and the 256-weight blocks, remain activated with the basic command.
 
-Les scripts, les prototypes et les résultats bruts de cette campagne
-sont dans `/tmp/mini-lfm3-more/`.
+The scripts, prototypes and raw results of this campaign are in `/tmp/mini-lfm3-more/`.
