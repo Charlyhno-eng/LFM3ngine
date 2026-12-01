@@ -13,4 +13,12 @@ typedef struct {
 
 extern const MiniEngineApi mini_engine_api_v3;
 
+typedef struct {
+    MiniEngineApi base;
+    MiniResult (*generate_grammar)(MiniEngine *, const char *, const char *, int, bool,
+                                   atomic_bool *, MiniOutput, void *);
+} MiniEngineApiV4;
+
+extern const MiniEngineApiV4 mini_engine_api_v4;
+
 #endif

@@ -15,6 +15,7 @@
 #include <ggml-cpu.h>
 #include <llama.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -474,8 +475,118 @@ static bool emit_token(MiniEngine *engine, llama_token token, MiniStats stats, M
     return true;
 }
 
-MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *cancel,
-                         MiniOutput output, void *data)
+typedef struct {
+    struct llama_sampler *grammar;
+    llama_token_data *candidates;
+    llama_token *tokens;
+    size_t count;
+#ifdef MINI_CPU_FAST_OUTPUT
+    llama_token *allowed_rows;
+    size_t allowed_count;
+    llama_token shortlisted_token;
+#endif
+} GrammarSampling;
+
+static llama_token best_scored_token(const float *logits, const llama_token *tokens, size_t count)
+{
+    llama_token best = LLAMA_TOKEN_NULL;
+    float score = -INFINITY;
+    for (size_t i = 0; i < count; ++i) {
+        const llama_token id = tokens[i];
+        if (logits[id] > score && isfinite(logits[id])) {
+            best = id;
+            score = logits[id];
+        }
+    }
+    return best;
+}
+
+static llama_token best_grammar_token(GrammarSampling *sampling, const float *logits)
+{
+    const llama_token top = best_scored_token(logits, sampling->tokens, sampling->count);
+    if (top == LLAMA_TOKEN_NULL) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    // Test the highest score first to avoid decoding the other token pieces in the common case.
+    llama_token_data candidate = {top, logits[top], 0.0f};
+    llama_token_data_array candidates = {&candidate, 1, -1, false};
+    llama_sampler_apply(sampling->grammar, &candidates);
+    if (isfinite(candidate.logit)) {
+        return top;
+    }
+
+    size_t count = 0;
+    for (size_t i = 0; i < sampling->count; ++i) {
+        const llama_token id = sampling->tokens[i];
+        if (id != top && isfinite(logits[id])) {
+            sampling->candidates[count++] = (llama_token_data){id, logits[id], 0.0f};
+        }
+    }
+    candidates = (llama_token_data_array){sampling->candidates, count, -1, false};
+    llama_sampler_apply(sampling->grammar, &candidates);
+    llama_token best = LLAMA_TOKEN_NULL;
+    float score = -INFINITY;
+    for (size_t i = 0; i < candidates.size; ++i) {
+        if (candidates.data[i].logit > score) {
+            best = candidates.data[i].id;
+            score = candidates.data[i].logit;
+        }
+    }
+    return best;
+}
+
+#ifdef MINI_CPU_FAST_OUTPUT
+static bool check_grammar_shortlist(const float *logits, void *data,
+                                   const int32_t **allowed_rows, size_t *allowed_count)
+{
+    GrammarSampling *sampling = data;
+    sampling->shortlisted_token = best_grammar_token(sampling, logits);
+    if (sampling->shortlisted_token != LLAMA_TOKEN_NULL) {
+        return true;
+    }
+
+    for (size_t i = 0; i < sampling->count; ++i) {
+        sampling->candidates[i] = (llama_token_data){sampling->tokens[i], 0.0f, 0.0f};
+    }
+    llama_token_data_array candidates = {sampling->candidates, sampling->count, -1, false};
+    llama_sampler_apply(sampling->grammar, &candidates);
+    sampling->allowed_count = 0;
+    for (size_t i = 0; i < candidates.size; ++i) {
+        if (isfinite(candidates.data[i].logit)) {
+            sampling->allowed_rows[sampling->allowed_count++] = candidates.data[i].id;
+        }
+    }
+    *allowed_rows = sampling->allowed_rows;
+    *allowed_count = sampling->allowed_count;
+    return false;
+}
+#endif
+
+static llama_token sample_grammar(MiniEngine *engine, GrammarSampling *sampling)
+{
+    // Getting the logits also waits for any output projection and grammar check.
+    const float *logits = llama_get_logits_ith(engine->context, -1);
+    if (!logits) {
+        return LLAMA_TOKEN_NULL;
+    }
+#ifdef MINI_CPU_FAST_OUTPUT
+    const llama_token shortlisted = sampling->shortlisted_token;
+    sampling->shortlisted_token = LLAMA_TOKEN_NULL;
+    if (shortlisted != LLAMA_TOKEN_NULL) {
+        return shortlisted;
+    }
+    const size_t allowed_count = sampling->allowed_count;
+    sampling->allowed_count = 0;
+    if (allowed_count) {
+        return best_scored_token(logits, sampling->allowed_rows, allowed_count);
+    }
+#endif
+    return best_grammar_token(sampling, logits);
+}
+
+static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool *cancel,
+                           MiniOutput output, void *data, int max_tokens, GrammarSampling *sampling)
 {
     MiniResult result = {0};
     const double started = now();
@@ -514,8 +625,7 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     }
     const int turn_count = engine->start_count + question_count + engine->turn_count;
     const int previous_answer = engine->pending_answer_count + engine->end_count;
-    const int reply_budget = engine->capacity / 8 < engine->max_tokens ?
-        engine->capacity / 8 : engine->max_tokens;
+    const int reply_budget = engine->capacity / 8 < max_tokens ? engine->capacity / 8 : max_tokens;
     const int fresh_room = room - question_count + 1;
     const int reserve = reply_budget < fresh_room ? reply_budget : fresh_room;
     const int continued_position = engine->position + previous_answer + turn_count;
@@ -554,10 +664,12 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     }
 
     int answer_count = 0;
-    llama_sampler_reset(engine->sampler);
-    const int recent_start = engine->position > PENALTY_WINDOW ? engine->position - PENALTY_WINDOW : 0;
-    for (int i = recent_start; i < engine->position; ++i) {
-        llama_sampler_accept(engine->sampler, engine->recent[i % PENALTY_WINDOW]);
+    if (!sampling) {
+        llama_sampler_reset(engine->sampler);
+        const int recent_start = engine->position > PENALTY_WINDOW ? engine->position - PENALTY_WINDOW : 0;
+        for (int i = recent_start; i < engine->position; ++i) {
+            llama_sampler_accept(engine->sampler, engine->recent[i % PENALTY_WINDOW]);
+        }
     }
 
     // Keep the prefill state available in case generation produces hidden reasoning.
@@ -575,8 +687,8 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
     bool thinking = false;
     bool has_reasoning = false;
     int limit = engine->capacity - position - engine->end_count + 1;
-    if (limit > engine->max_tokens) {
-        limit = engine->max_tokens;
+    if (limit > max_tokens) {
+        limit = max_tokens;
     }
     const int think_budget = limit / 2 < THINK_LIMIT ? limit / 2 : THINK_LIMIT;
 
@@ -609,7 +721,15 @@ MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *
             thinking = false;
             continue;
         }
-        const llama_token token = mini_chat_sampler_sample(engine->sampler, engine->context, -1);
+        const llama_token token = sampling ? sample_grammar(engine, sampling) :
+            mini_chat_sampler_sample(engine->sampler, engine->context, -1);
+        if (sampling) {
+            if (token == LLAMA_TOKEN_NULL) {
+                result.error = "No token satisfies the grammar.";
+                break;
+            }
+            llama_sampler_accept(sampling->grammar, token);
+        }
         if (llama_vocab_is_eog(engine->vocab, token)) {
             result.status = MINI_DONE;
             break;
@@ -665,5 +785,84 @@ decoding_failed:
     mini_reset(engine);
     result.context_reset = true;
     result.error = "The model failed while generating the response.";
+    return result;
+}
+
+MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *cancel,
+                         MiniOutput output, void *data)
+{
+    return generate(engine, question, cancel, output, data, engine->max_tokens, NULL);
+}
+
+MiniResult mini_generate_grammar(MiniEngine *engine, const char *question, const char *grammar,
+                                int max_tokens, bool full_logits, atomic_bool *cancel,
+                                MiniOutput output, void *data)
+{
+    if (max_tokens < 0) {
+        return (MiniResult){.error = "The token limit must be nonnegative."};
+    }
+    const int limit = max_tokens > 0 && max_tokens < engine->max_tokens ? max_tokens : engine->max_tokens;
+    if (!grammar) {
+        return generate(engine, question, cancel, output, data, limit, NULL);
+    }
+    if (atomic_load_explicit(cancel, memory_order_relaxed)) {
+        return (MiniResult){.status = MINI_STOPPED};
+    }
+
+    struct llama_sampler *sampler = *grammar ? llama_sampler_init_grammar(engine->vocab, grammar, "root") : NULL;
+    if (!sampler) {
+        return (MiniResult){.error = "Could not initialize the GBNF grammar."};
+    }
+    const size_t size = (size_t)llama_vocab_n_tokens(engine->vocab);
+    GrammarSampling sampling = {
+        .grammar = sampler,
+        .candidates = malloc(size * sizeof(*sampling.candidates)),
+        .tokens = malloc(size * sizeof(*sampling.tokens)),
+#ifdef MINI_CPU_FAST_OUTPUT
+        .allowed_rows = full_logits ? NULL : malloc(size * sizeof(*sampling.allowed_rows)),
+        .shortlisted_token = LLAMA_TOKEN_NULL,
+#endif
+    };
+    MiniResult result = {.error = "Insufficient memory for constrained generation."};
+    if (!sampling.candidates || !sampling.tokens) {
+        goto cleanup;
+    }
+#ifdef MINI_CPU_FAST_OUTPUT
+    if (!full_logits && !sampling.allowed_rows) {
+        goto cleanup;
+    }
+#else
+    (void)full_logits;
+#endif
+
+    // Constrain the visible reply and let the grammar decide when EOG is legal.
+    for (llama_token id = 0; (size_t)id < size; ++id) {
+        if (id == engine->think_start || id == engine->think_end) {
+            continue;
+        }
+        const enum llama_token_attr attr = llama_vocab_get_attr(engine->vocab, id);
+        if (llama_vocab_is_eog(engine->vocab, id) ||
+            !(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_UNUSED))) {
+            sampling.tokens[sampling.count++] = id;
+        }
+    }
+
+#ifdef MINI_CPU_FAST_OUTPUT
+    mini_set_output_policy(engine->pool, full_logits, full_logits ? NULL : check_grammar_shortlist, &sampling);
+#endif
+    result = generate(engine, question, cancel, output, data, limit, &sampling);
+#ifdef MINI_CPU_FAST_OUTPUT
+    // The projection callback borrows sampling until the backend finishes.
+    llama_synchronize(engine->context);
+    mini_set_output_policy(engine->pool, false, NULL, NULL);
+#endif
+
+cleanup:
+#ifdef MINI_CPU_FAST_OUTPUT
+    free(sampling.allowed_rows);
+#endif
+    free(sampling.tokens);
+    free(sampling.candidates);
+    llama_sampler_free(sampler);
     return result;
 }

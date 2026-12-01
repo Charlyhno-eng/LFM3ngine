@@ -13,7 +13,8 @@
 | `cmake/Lfm3Backend.cmake` | Restrict the model loader to LFM3 and patch the bundled CPU and tokenizer sources at configure time. |
 
 The terminal chat loads the adjacent engine module when it opens a model.
-The module and benchmark use the same C11 `mini-engine` target.
+The module and benchmark use the same C11 `mini-engine` target. Clients can use
+that target or load the module through the [native C API](native-api.md).
 The application sources are C11. Building the bundled llama.cpp dependency
 requires C++. A C ABI accessor in the adapted dependency exposes its graph
 scheduler so the C engine can discard unused scratch pages.

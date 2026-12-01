@@ -2,7 +2,9 @@
 
 - [Linux usage](linux.md) covers the interactive chat, its shortcuts and redirected input.
 - [Architecture](architecture.md) maps the source directories, build targets and conversation state.
+- [Native C API](native-api.md) shows how to reuse a loaded engine and pass an optional GBNF grammar with a prompt.
 - [LFM3 decode benchmarks](optimization/lfm3-q4-k-m-decode.md) records the CPU and GPU comparisons.
+- [Native GBNF decoding](optimization/lfm3-grammar-decode-2026-12-01.md) compares constrained and unconstrained CPU throughput and reproduces shortlist recovery.
 - [November 30 LFM3 CPU throughput campaign](optimization/lfm3-throughput-campaign-2026-11-30.md) covers projections, speculation, long contexts and CPU/GPU settings.
 - [LFM3 prefill and decode throughput](optimization/lfm3-prefill-decode-2026-11-30.md) compares batches, CPU distribution and projection kernels.
 - [CPU throughput in short LFM3 conversations](optimization/lfm3-short-chat-cpu-2026-11-30.md) measures the first turns, the re-launches and the throughput with a long history.

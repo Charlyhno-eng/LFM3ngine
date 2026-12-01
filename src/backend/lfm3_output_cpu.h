@@ -24,6 +24,12 @@ struct mini_fast_output {
     struct mini_output_block * weights;
     int32_t eog[MINI_OUTPUT_MAX_EOG];
     size_t eog_count;
+    bool full_logits;
+    mini_output_check check;
+    void *check_data;
+    bool shortlist_valid;
+    const int32_t *allowed_rows;
+    size_t allowed_count;
 };
 
 struct mini_output_candidate {
@@ -42,6 +48,17 @@ void mini_enable_fast_output(struct ggml_threadpool * pool, const int32_t * eog,
     memcpy(output->eog, eog, count * sizeof(*eog));
     output->eog_count = count;
     pool->fast_output = output;
+}
+
+void mini_set_output_policy(struct ggml_threadpool *pool, bool full_logits,
+                            mini_output_check check, void *data) {
+    if (pool->fast_output) {
+        pool->fast_output->full_logits = full_logits;
+        pool->fast_output->check = check;
+        pool->fast_output->check_data = data;
+        pool->fast_output->allowed_rows = NULL;
+        pool->fast_output->allowed_count = 0;
+    }
 }
 
 static void mini_free_fast_output(struct mini_fast_output * output) {
@@ -189,7 +206,7 @@ static void mini_output_score_row(const struct ggml_tensor * weights, const bloc
 
 static bool mini_compute_fast_output(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     struct mini_fast_output * output = params->threadpool->fast_output;
-    if (!output || params->use_ref || params->nth != MINI_OUTPUT_THREADS) {
+    if (!output || output->full_logits || params->use_ref || params->nth != MINI_OUTPUT_THREADS) {
         return false;
     }
     const struct ggml_tensor * weights = dst->src[0];
@@ -265,6 +282,33 @@ static bool mini_compute_fast_output(const struct ggml_compute_params * params, 
             mini_output_score_row(weights, activation, logits, row);
         }
     }
+    if (output->check) {
+        // Check the completed shortlist before leaving the projection. Every
+        // worker falls back together, without replaying a recurrent model step.
+        ggml_barrier(params->threadpool);
+        if (params->ith == 0) {
+            output->shortlist_valid = output->check(logits, output->check_data,
+                                                    &output->allowed_rows, &output->allowed_count);
+        }
+        ggml_barrier(params->threadpool);
+        if (output->shortlist_valid) {
+            return true;
+        }
+        // Sparse grammars can recover with exact scores for just the legal
+        // rows. For dense sets the regular contiguous projection is cheaper.
+        if (output->allowed_count > MINI_OUTPUT_VOCAB / 8) {
+            return false;
+        }
+        for (int row = start; row < end; ++row) {
+            logits[row] = -INFINITY;
+        }
+        for (size_t i = 0; i < output->allowed_count; ++i) {
+            const int row = output->allowed_rows[i];
+            if (row >= start && row < end) {
+                mini_output_score_row(weights, activation, logits, row);
+            }
+        }
+    }
     return true;
 }
 #else
@@ -273,5 +317,12 @@ void mini_enable_fast_output(struct ggml_threadpool * pool, const int32_t * eog,
     (void) pool;
     (void) eog;
     (void) count;
+}
+void mini_set_output_policy(struct ggml_threadpool *pool, bool full_logits,
+                            mini_output_check check, void *data) {
+    (void) pool;
+    (void) full_logits;
+    (void) check;
+    (void) data;
 }
 #endif

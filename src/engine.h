@@ -55,4 +55,10 @@ void mini_reset(MiniEngine *engine);
 MiniResult mini_generate(MiniEngine *engine, const char *question, atomic_bool *cancel,
                          MiniOutput output, void *data);
 
+// NULL grammar uses the chat sampler. GBNF with a root rule uses constrained greedy sampling.
+// Zero max_tokens uses the engine limit. full_logits selects exact whole-vocabulary scoring with GBNF.
+MiniResult mini_generate_grammar(MiniEngine *engine, const char *question, const char *grammar,
+                                int max_tokens, bool full_logits, atomic_bool *cancel,
+                                MiniOutput output, void *data);
+
 #endif
