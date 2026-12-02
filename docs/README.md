@@ -5,6 +5,7 @@
 - [Native C API](native-api.md) shows how to reuse a loaded engine and pass an optional GBNF grammar with a prompt.
 - [LFM3 decode benchmarks](optimization/lfm3-q4-k-m-decode.md) records the CPU and GPU comparisons.
 - [Native GBNF decoding](optimization/lfm3-grammar-decode-2026-12-01.md) compares constrained and unconstrained CPU throughput and reproduces shortlist recovery.
+- [Cerebras and Together AI CPU decoding trials](optimization/lfm3-cerebras-together-2026-12-02.md) covers layer skipping, speculative decoding, batched verification and full-history attention.
 - [November 30 LFM3 CPU throughput campaign](optimization/lfm3-throughput-campaign-2026-11-30.md) covers projections, speculation, long contexts and CPU/GPU settings.
 - [LFM3 prefill and decode throughput](optimization/lfm3-prefill-decode-2026-11-30.md) compares batches, CPU distribution and projection kernels.
 - [CPU throughput in short LFM3 conversations](optimization/lfm3-short-chat-cpu-2026-11-30.md) measures the first turns, the re-launches and the throughput with a long history.
@@ -44,5 +45,6 @@
 - [CPU throughput reference and architecture experiments](optimization/reference-cpu-2026-11-27.md)
 - [C sampler and attention kernels](optimization/lfm3-c-backend-2026-11-28.md)
 - [CPU saturation and large pages for model weights](optimization/lfm3-cpu-saturation-2026-11-28.md)
+- [10KILOMIND comparison and shared large pages](optimization/lfm3-kilomind-2026-12-02.md)
 - [Iris Xe offload and larger prompt batches](optimization/lfm3-full-model-prefill-2026-11-28.md)
 - [RAM reclamation and lower CPU use](optimization/lfm3-resource-use-2026-11-28.md)

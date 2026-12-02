@@ -35,9 +35,102 @@ struct attention_group {
     _Alignas(64) float accumulators[group_size][head_size];
 };
 
-static void mini_q8_attention_run(
+#if defined(__GLIBC__) && defined(__AVX512VL__) && defined(__FMA__)
+#define MINI_Q8_WIDE_SOFTMAX 1
+#else
+#define MINI_Q8_WIDE_SOFTMAX 0
+#endif
+
+#if MINI_Q8_WIDE_SOFTMAX
+static inline __m128 mini_q8_exp4(__m128 x)
+{
+    // Reduce exp(x) to 2^exponent * exp(r), with |r| <= log(2)/2.
+    const __m256d input = _mm256_cvtps_pd(x);
+    const __m256d exponent = _mm256_round_pd(_mm256_mul_pd(input, _mm256_set1_pd(0x1.71547652b82fep+0)),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256d r = _mm256_fnmadd_pd(exponent, _mm256_set1_pd(0x1.62e42fefa39efp-1), input);
+    const __m256d square = _mm256_mul_pd(r, r);
+    const __m256d fourth = _mm256_mul_pd(square, square);
+    const __m256d p1 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 6), _mm256_set1_pd(1.0 / 2));
+    const __m256d p2 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 120), _mm256_set1_pd(1.0 / 24));
+    const __m256d p3 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 5040), _mm256_set1_pd(1.0 / 720));
+    const __m256d p4 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 362880), _mm256_set1_pd(1.0 / 40320));
+    const __m256d tail = _mm256_fmadd_pd(fourth, p4, _mm256_fmadd_pd(square, p3, p2));
+    const __m256d mantissa = _mm256_fmadd_pd(square, _mm256_fmadd_pd(square, tail, p1),
+        _mm256_add_pd(_mm256_set1_pd(1.0), r));
+    const __m256d wide = _mm256_scalef_pd(mantissa, exponent);
+    const __m128 rounded = _mm256_cvtpd_ps(wide);
+
+    // A normal float discards 29 bits of the double significand. Use
+    // expf within 1/128 ULP of halfway. This covers the polynomial's
+    // truncation error and the glibc expf nearest-rounding error bound.
+    const int64_t halfway = INT64_C(1) << 28;
+    const int64_t guard = INT64_C(1) << 22;
+    const __m256i discarded = _mm256_and_si256(_mm256_castpd_si256(wide), _mm256_set1_epi64x(2 * halfway - 1));
+    const __m256i distance = _mm256_sub_epi64(discarded, _mm256_set1_epi64x(halfway - guard));
+    unsigned near_tie = _mm256_cmp_epu64_mask(distance, _mm256_set1_epi64x(2 * guard), _MM_CMPINT_LE);
+    if (!near_tie) {
+        return rounded;
+    }
+    float args[group_size];
+    float values[group_size];
+    _mm_storeu_ps(args, x);
+    _mm_storeu_ps(values, rounded);
+    do {
+        const int head = __builtin_ctz(near_tie);
+        values[head] = expf(args[head]);
+        near_tie &= near_tie - 1;
+    } while (near_tie);
+    return _mm_loadu_ps(values);
+}
+
+static inline bool mini_q8_softmax4(struct attention_group *state, const float scores[group_size],
+                                   float scale, float mask, __m512 weights[group_size])
+{
+    const __m128 logits = _mm_fmadd_ps(_mm_loadu_ps(scores), _mm_set1_ps(scale), _mm_set1_ps(mask));
+    const __m128 maxima = _mm_loadu_ps(state->maxima);
+    const __mmask8 increased = _mm_cmp_ps_mask(logits, maxima, _CMP_GT_OQ);
+    const __m128 delta = _mm_sub_ps(logits, maxima);
+    const __m128 argument = _mm_mask_sub_ps(delta, increased, maxima, logits);
+    // Leave initial -infinity maxima and results near underflow to scalar expf.
+    if (_mm_cmp_ps_mask(argument, _mm_set1_ps(-80.0f), _CMP_NGE_UQ)) {
+        return false;
+    }
+
+    const __m128 one = _mm_set1_ps(1.0f);
+    const __m128 factors = mini_q8_exp4(argument);
+    const __m128 value_weights = _mm_mask_mov_ps(factors, increased, one);
+    const __m128 previous_weights = _mm_mask_mov_ps(one, increased, factors);
+    _mm_storeu_ps(state->sums, _mm_fmadd_ps(_mm_loadu_ps(state->sums), previous_weights, value_weights));
+    if (increased) {
+        _mm_storeu_ps(state->maxima, _mm_mask_mov_ps(maxima, increased, logits));
+        float factor[group_size];
+        _mm_storeu_ps(factor, factors);
+        for (int h = 0; h < group_size; ++h) {
+            if (increased & (1u << h)) {
+                ggml_vec_scale_f32(head_size, state->accumulators[h], factor[h]);
+            }
+        }
+    }
+    const __m512 values = _mm512_broadcast_f32x4(value_weights);
+    weights[0] = _mm512_shuffle_ps(values, values, 0x00);
+    weights[1] = _mm512_shuffle_ps(values, values, 0x55);
+    weights[2] = _mm512_shuffle_ps(values, values, 0xaa);
+    weights[3] = _mm512_shuffle_ps(values, values, 0xff);
+    return true;
+}
+#endif
+
+// Specialize the grouped and short paths so the short loop stays scalar.
+#if MINI_Q8_WIDE_SOFTMAX
+static inline __attribute__((always_inline))
+#else
+static
+#endif
+void mini_q8_attention_run(
         const struct ggml_tensor *dst, int64_t ic_start, int64_t ic_end,
-        int64_t first_kv_head, int64_t group_count, float *partials, int64_t partial_stride)
+        int64_t first_kv_head, int64_t group_count, float *partials, int64_t partial_stride,
+        bool wide_softmax)
 {
     const struct ggml_tensor *q = dst->src[0];
     const struct ggml_tensor *k = dst->src[1];
@@ -45,6 +138,9 @@ static void mini_q8_attention_run(
     const struct ggml_tensor *mask = dst->src[3];
     const ggml_fp16_t *mask_row = mask ? mask->data : NULL;
     const float scale = ggml_get_op_params_f32(dst, 0);
+#if !MINI_Q8_WIDE_SOFTMAX
+    (void)wide_softmax;
+#endif
     const ggml_from_float_t quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
     const __m512i sign_bit = _mm512_set1_epi8(-128);
     const __m512i zero = _mm512_setzero_si512();
@@ -110,19 +206,24 @@ static void mini_q8_attention_run(
                         _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(dot[pair]), 1)));
                 }
                 __m512 weights[group_size];
-                for (int h = 0; h < group_size; ++h) {
-                    const float s = scores[h] * scale + mv;
-                    float ms = 1.0f;
-                    float vs = 1.0f;
-                    if (s > state->maxima[h]) {
-                        ms = expf(state->maxima[h] - s);
-                        state->maxima[h] = s;
-                        ggml_vec_scale_f32(head_size, state->accumulators[h], ms);
-                    } else {
-                        vs = expf(s - state->maxima[h]);
+#if MINI_Q8_WIDE_SOFTMAX
+                if (!wide_softmax || !mini_q8_softmax4(state, scores, scale, mv, weights))
+#endif
+                {
+                    for (int h = 0; h < group_size; ++h) {
+                        const float s = scores[h] * scale + mv;
+                        float ms = 1.0f;
+                        float vs = 1.0f;
+                        if (s > state->maxima[h]) {
+                            ms = expf(state->maxima[h] - s);
+                            state->maxima[h] = s;
+                            ggml_vec_scale_f32(head_size, state->accumulators[h], ms);
+                        } else {
+                            vs = expf(s - state->maxima[h]);
+                        }
+                        state->sums[h] = state->sums[h] * ms + vs;
+                        weights[h] = _mm512_set1_ps(vs);
                     }
-                    state->sums[h] = state->sums[h] * ms + vs;
-                    weights[h] = _mm512_set1_ps(vs);
                 }
 
                 const block_q8_0 *v_row = (const block_q8_0 *)(v_base + ic * v->nb[1]);
@@ -175,11 +276,17 @@ bool mini_q8_attention_group(
         return false;
     }
 
-    const int64_t kv_heads = dst->src[1]->ne[2];
+    const struct ggml_tensor *k = dst->src[1];
+    const int64_t kv_heads = k->ne[2];
+#if MINI_Q8_WIDE_SOFTMAX
+    const bool wide_softmax = k->ne[1] >= 4096 && _MM_GET_ROUNDING_MODE() == _MM_ROUND_NEAREST;
+#else
+    const bool wide_softmax = false;
+#endif
     for (int64_t first = 0; first < kv_heads; first += max_kv_heads) {
         const int64_t remaining = kv_heads - first;
         const int64_t count = remaining < max_kv_heads ? remaining : max_kv_heads;
-        mini_q8_attention_run(dst, ic_start, ic_end, first, count, partials, partial_stride);
+        mini_q8_attention_run(dst, ic_start, ic_end, first, count, partials, partial_stride, wide_softmax);
     }
     return true;
 }
@@ -208,6 +315,12 @@ static bool mini_q8_is_padding_mask(const ggml_fp16_t *mask, int64_t length)
     return true;
 }
 
+static void mini_q8_attention_run_short(const struct ggml_tensor *dst, int64_t start, int64_t end,
+                                        int worker, float *partials, int64_t stride)
+{
+    mini_q8_attention_run(dst, start, end, worker, 1, partials, stride, false);
+}
+
 bool mini_q8_attention_short(const struct ggml_tensor *dst, int worker, int workers,
                              int64_t chunk_size, float *partials)
 {
@@ -223,7 +336,7 @@ bool mini_q8_attention_short(const struct ggml_tensor *dst, int worker, int work
             return false;
         }
         float local[max_kv_heads * group_size * partial_size];
-        mini_q8_attention_run(dst, 0, k->ne[1], worker, 1, local, partial_size);
+        mini_q8_attention_run_short(dst, 0, k->ne[1], worker, local, partial_size);
         const int first_head = worker * group_size;
         for (int h = first_head; h < first_head + group_size; ++h) {
             const float *partial = local + h * partial_size;
@@ -243,8 +356,8 @@ bool mini_q8_attention_short(const struct ggml_tensor *dst, int worker, int work
         const int64_t start = chunk * chunk_size;
         const int64_t limit = start + chunk_size;
         const int64_t end = limit < k->ne[1] ? limit : k->ne[1];
-        mini_q8_attention_run(dst, start, end, worker, 1,
-                              partials + chunk * partial_size, workers * partial_size);
+        mini_q8_attention_run_short(dst, start, end, worker,
+                                    partials + chunk * partial_size, workers * partial_size);
     }
     return true;
 }
