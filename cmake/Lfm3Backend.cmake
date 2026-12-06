@@ -176,6 +176,60 @@ function(mini_size_optimize_model_loader target)
         TARGET_DIRECTORY ${target} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
 endfunction()
 
+function(mini_use_builtin_cpu_device target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(source "llama.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${source}")
+    file(READ "${source_dir}/${source}" code)
+
+    set(probe_start "bool llama_supports_gpu_offload(void) {")
+    set(probe_end "const char * llama_version(void) {")
+    string(FIND "${code}" "${probe_start}" start)
+    string(FIND "${code}" "${probe_end}" end)
+    if(NOT "${source}" IN_LIST sources OR start EQUAL -1 OR end LESS_EQUAL start)
+        message(FATAL_ERROR "Review llama.cpp backend discovery when updating llama.cpp.")
+    endif()
+    string(SUBSTRING "${code}" 0 ${start} before)
+    string(SUBSTRING "${code}" ${end} -1 after)
+    set(code "${before}bool llama_supports_gpu_offload(void) { return false; }\nbool llama_supports_rpc(void) { return false; }\n\n${after}")
+    mini_replace_pinned_source(code [=[
+
+    if (!ggml_backend_reg_count()) {
+        ggml_backend_load_all();
+    }
+]=] "")
+
+    set(device_start "static bool llama_prepare_model_devices(")
+    set(device_end "// Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback")
+    string(FIND "${code}" "${device_start}" start)
+    string(FIND "${code}" "${device_end}" end)
+    if(start EQUAL -1 OR end LESS_EQUAL start)
+        message(FATAL_ERROR "Review llama.cpp device selection when updating llama.cpp.")
+    endif()
+    string(SUBSTRING "${code}" 0 ${start} before)
+    string(SUBSTRING "${code}" ${end} -1 after)
+    set(selection [=[
+static bool llama_prepare_model_devices(const llama_model_params & params, llama_model *) {
+    // An empty model device list uses the CPU device registered by GGML.
+    if ((params.devices && params.devices[0]) || params.split_mode == LLAMA_SPLIT_MODE_TENSOR ||
+            !ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        LLAMA_LOG_ERROR("%s: this build uses the built-in CPU device\n", __func__);
+        return false;
+    }
+    return true;
+}
+
+]=])
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-cpu-only.cpp")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${before}${selection}${after}" @ONLY)
+    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    list(REMOVE_ITEM sources "${source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
 function(mini_expose_llama_scheduler target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
@@ -201,18 +255,39 @@ ggml_backend_sched_t mini_llama_get_scheduler(struct llama_context * ctx) {
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
-function(mini_allocate_cpu_buffers_on_demand target)
+function(mini_configure_cpu_buffers target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
     set(backend_source "ggml-backend.cpp")
-    set(allocator "static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {\n")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${backend_source}")
     file(READ "${source_dir}/${backend_source}" backend_code)
-    string(FIND "${backend_code}" "${allocator}" allocator_pos)
-    if(NOT backend_source IN_LIST sources OR allocator_pos EQUAL -1)
-        message(FATAL_ERROR "Review the CPU buffer allocator when updating llama.cpp.")
+    if(NOT backend_source IN_LIST sources)
+        message(FATAL_ERROR "Review the GGML backend sources when updating llama.cpp.")
     endif()
 
+    mini_replace_pinned_source(backend_code
+        "if (!ggml_backend_buffer_is_meta(buffer) && buffer->size == 0)" "if (buffer->size == 0)")
+    mini_replace_pinned_source(backend_code [=[
+    } else if (ggml_backend_buffer_is_meta(buffer)) {
+        ggml_backend_meta_buffer_set_usage(buffer, usage);
+]=] "")
+    mini_replace_pinned_source(backend_code
+        "GGML_ASSERT(ggml_backend_buffer_is_meta(buffer) ||\n"
+        "GGML_ASSERT(\n")
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT GGML_CPU_HBM)
+        mini_allocate_cpu_buffers_on_demand(backend_code)
+    endif()
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-backend-mini.cpp")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${backend_code}" @ONLY)
+    list(REMOVE_ITEM sources "${backend_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
+function(mini_allocate_cpu_buffers_on_demand variable)
+    set(backend_code "${${variable}}")
+    set(allocator "static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {\n")
     set(unmap_buffer [=[
 static void mini_unmap_cpu_buffer(ggml_backend_buffer_t buffer) {
     munmap(buffer->context, buffer->size);
@@ -236,7 +311,7 @@ static void mini_unmap_cpu_buffer(ggml_backend_buffer_t buffer) {
         }
     }
 ]=])
-    string(REPLACE "${allocator}" "${unmap_buffer}${allocator}${mapped_allocator}" backend_code "${backend_code}")
+    mini_replace_pinned_source(backend_code "${allocator}" "${unmap_buffer}${allocator}${mapped_allocator}")
     set(discard_scratch [=[
 extern "C" {
 GGML_API void mini_discard_cpu_compute_buffer(ggml_backend_buffer_t buffer);
@@ -254,12 +329,7 @@ void mini_discard_cpu_sched_buffers(ggml_backend_sched_t sched) {
 }
 }
 ]=])
-    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-backend-mini.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}"
-        CONTENT "#include <sys/mman.h>\n${backend_code}\n${discard_scratch}" @ONLY)
-    list(REMOVE_ITEM sources "${backend_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+    set(${variable} "#include <sys/mman.h>\n${backend_code}\n${discard_scratch}" PARENT_SCOPE)
 endfunction()
 
 function(mini_tune_cpu_graph_buffers target)
@@ -304,19 +374,83 @@ void mini_discard_cpu_graph_buffers(ggml_gallocr_t allocator) {
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
-function(mini_tune_llama_cpu target)
+function(mini_configure_cpu_dispatch target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
-    set(cpu_source "ggml-cpu/ggml-cpu.c")
+    set(dispatch_source "ggml-cpu/ggml-cpu.c")
+    set(device_source "ggml-cpu/ggml-cpu.cpp")
+    if(NOT dispatch_source IN_LIST sources OR NOT device_source IN_LIST sources)
+        message(FATAL_ERROR "Review GGML CPU dispatch when updating llama.cpp.")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${source_dir}/${dispatch_source}" "${source_dir}/${device_source}")
+    file(READ "${source_dir}/${dispatch_source}" cpu_code)
+    file(READ "${source_dir}/${device_source}" device_code)
+
+    # LFM3 inference uses short convolution and attention. Training, vision
+    # and other model families' sequence operators have no LFM3 graph nodes.
+    set(unused_ops
+        REPEAT_BACK SILU_BACK RMS_NORM_BACK GET_ROWS_BACK SOFT_MAX_BACK ROPE_BACK
+        CONV_TRANSPOSE_1D IM2COL IM2COL_BACK IM2COL_3D COL2IM_1D CONV_2D CONV_3D
+        CONV_2D_DW CONV_TRANSPOSE_2D POOL_1D POOL_2D POOL_2D_BACK UPSCALE
+        PAD_REFLECT_1D TIMESTEP_EMBEDDING WIN_PART WIN_UNPART GET_REL_POS ADD_REL_POS
+        FLASH_ATTN_BACK SSM_SCAN RWKV_WKV6 RWKV_WKV7 GATED_LINEAR_ATTN GATED_DELTA_NET
+        LIGHTNING_INDEXER DSV4_HC_COMB DSV4_HC_PRE DSV4_HC_POST TOP_K_MASK
+        CROSS_ENTROPY_LOSS CROSS_ENTROPY_LOSS_BACK OPT_STEP_ADAMW OPT_STEP_SGD)
+
+    string(FIND "${cpu_code}" "static void ggml_compute_forward(" start)
+    string(FIND "${cpu_code}" "// Android's libc implementation" end)
+    if(start EQUAL -1 OR end LESS_EQUAL start)
+        message(FATAL_ERROR "Review the GGML operator switch when updating llama.cpp.")
+    endif()
+    string(SUBSTRING "${cpu_code}" 0 ${start} before)
+    math(EXPR length "${end} - ${start}")
+    string(SUBSTRING "${cpu_code}" ${start} ${length} dispatch)
+    string(SUBSTRING "${cpu_code}" ${end} -1 after)
+    set(disabled_cases "")
+    foreach(op IN LISTS unused_ops)
+        set(case "        case GGML_OP_${op}:")
+        string(REGEX MATCH "${case}\n +\\{[^}]*\\}[ \n]+break;\n" body "${dispatch}")
+        if(NOT body)
+            message(FATAL_ERROR "Review the GGML ${op} handler when updating llama.cpp.")
+        endif()
+        string(REPLACE "${body}" "" dispatch "${dispatch}")
+        string(APPEND disabled_cases "${case}\n")
+    endforeach()
+    set(count_case "        case GGML_OP_COUNT:")
+    mini_replace_pinned_source(dispatch "${count_case}"
+        "${disabled_cases}            GGML_ABORT(\"operator %s is unavailable in the LFM3 CPU build\", ggml_op_name(tensor->op));\n${count_case}")
+    set(cpu_code "${before}${dispatch}${after}")
+
+    # Reject these operators in the device API before they can reach dispatch.
+    set(supports "static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {\n")
+    mini_replace_pinned_source(device_code "${supports}"
+        "${supports}    switch (op->op) {\n${disabled_cases}            return false;\n        default:\n            break;\n    }\n")
+
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        mini_tune_x86_cpu_dispatch(cpu_code)
+        set(cpu_code "#include \"lfm3_matvec.h\"\n${cpu_code}")
+    endif()
+    set(generated_dispatch "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-lfm3.c")
+    set(generated_device "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-device-lfm3.cpp")
+    file(CONFIGURE OUTPUT "${generated_dispatch}" CONTENT "${cpu_code}" @ONLY)
+    file(CONFIGURE OUTPUT "${generated_device}" CONTENT "${device_code}" @ONLY)
+    set_source_files_properties("${generated_dispatch}" TARGET_DIRECTORY ${target}
+        PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
+    list(REMOVE_ITEM sources "${dispatch_source}" "${device_source}")
+    list(APPEND sources "${generated_dispatch}" "${generated_device}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
+function(mini_tune_x86_cpu_dispatch variable)
+    set(cpu_code "${${variable}}")
     set(stock_schedule "if (nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {")
     set(chunk_setup "    // Now select a reasonable chunk size.")
     set(row_tiling "    // block-tiling attempt")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${cpu_source}")
-    file(READ "${source_dir}/${cpu_source}" cpu_code)
     string(FIND "${cpu_code}" "${stock_schedule}" schedule_pos)
     string(FIND "${cpu_code}" "${chunk_setup}" chunk_pos)
     string(FIND "${cpu_code}" "${row_tiling}" tiling_pos)
-    if(NOT cpu_source IN_LIST sources OR schedule_pos EQUAL -1 OR chunk_pos EQUAL -1 OR tiling_pos EQUAL -1)
+    if(schedule_pos EQUAL -1 OR chunk_pos EQUAL -1 OR tiling_pos EQUAL -1)
         message(FATAL_ERROR "Review the single-token CPU projections when updating llama.cpp.")
     endif()
 
@@ -487,14 +621,7 @@ bool mini_cpu_short_decode(const struct ggml_threadpool *pool) {
 #if GGML_USE_LLAMAFILE]=])
         string(REPLACE "${quantized}" "${fast_projection}" cpu_code "${cpu_code}")
     endif()
-    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-lfm3.c")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT
-        "#include \"lfm3_matvec.h\"\n${cpu_code}" @ONLY)
-    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
-        PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
-    list(REMOVE_ITEM sources "${cpu_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+    set(${variable} "${cpu_code}" PARENT_SCOPE)
 endfunction()
 
 function(mini_vectorize_q4_k_scales variable kernel_start)

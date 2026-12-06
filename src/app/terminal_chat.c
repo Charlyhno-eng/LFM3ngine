@@ -6,6 +6,7 @@
 #include <curses.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -25,7 +26,7 @@ enum {
     HISTORY_LIMIT = 100,
     TURN_LIMIT = 32,
     TRANSCRIPT_BYTES = 65536,
-    MAX_PAD_ROWS = 4096,
+    TRANSCRIPT_COLUMNS = 240,
     HEADER_ROWS = 3,
     FOOTER_ROWS = 2,
     STREAM_REFRESH_MS = 125,
@@ -66,7 +67,36 @@ typedef struct {
 typedef struct {
     char *question;
     Text reply;
+    bool context_reset;
 } Turn;
+
+typedef enum {
+    BLANK_LINE,
+    USER_LABEL,
+    QUESTION_LINE,
+    ASSISTANT_LABEL,
+    REPLY_LINE,
+    CONTEXT_RESET_LINE,
+} LinePart;
+
+typedef struct {
+    uint32_t offset;
+    uint32_t length;
+    uint8_t turn;
+    uint8_t part;
+} TranscriptLine;
+
+typedef struct {
+    TranscriptLine *lines;
+    int capacity;
+    int count;
+    int width;
+    int column;
+    int laid_out_turns;
+    uint32_t reply_offset;
+    int painted_top;
+    int painted_height;
+} Transcript;
 
 typedef struct {
     Worker worker;
@@ -85,14 +115,10 @@ typedef struct {
     MiniResources resources;
     double cpu_percent;
 
-    WINDOW *pad;
+    Transcript transcript;
     Turn turns[TURN_LIMIT];
     int turn_count;
-    int reply_row;
-    int transcript_rows;
     int scroll;
-    bool rebuild;
-    bool reply_changed;
 
     wchar_t *draft;
     wchar_t *saved_draft;
@@ -261,13 +287,9 @@ static void clear_transcript(Chat *chat)
         free_turn(&chat->turns[i]);
     }
     chat->turn_count = 0;
-    chat->transcript_rows = 0;
     chat->scroll = 0;
-    chat->rebuild = true;
-    if (chat->pad) {
-        delwin(chat->pad);
-        chat->pad = NULL;
-    }
+    free(chat->transcript.lines);
+    chat->transcript = (Transcript){ .painted_top = -1 };
 }
 
 static void start_question(Chat *chat, char *question)
@@ -293,10 +315,10 @@ static void start_question(Chat *chat, char *question)
     if (first) {
         chat->turn_count -= first;
         memmove(chat->turns, chat->turns + first, sizeof(Turn) * (size_t)chat->turn_count);
+        chat->transcript.width = 0;
     }
     chat->turns[chat->turn_count++] = (Turn){ .question = question };
     chat->scroll = -1;
-    chat->rebuild = true;
     chat->notice = "Generating…";
 }
 
@@ -330,14 +352,14 @@ static bool receive(Chat *chat)
     }
     Worker *worker = &chat->worker;
     pthread_mutex_lock(&worker->lock);
-    if (worker->pending.length) {
+    const bool received_text = worker->pending.length != 0;
+    if (received_text) {
         Turn *turn = &chat->turns[chat->turn_count - 1];
         if (!append(&turn->reply, worker->pending.bytes, worker->pending.length)) {
             worker->result.error = "Insufficient memory to display the response.";
             atomic_store_explicit(&worker->cancel, true, memory_order_relaxed);
         }
         worker->pending.length = 0;
-        chat->reply_changed = true;
     }
     const MiniResult result = worker->result;
     const bool done = worker->done;
@@ -346,12 +368,16 @@ static bool receive(Chat *chat)
     const bool changed = result.stats.tokens != chat->stats.tokens;
     chat->stats = result.stats;
     if (!done) {
-        return changed;
+        return changed || received_text;
     }
 
     const Job finished = chat->job;
     chat->job = NO_JOB;
     chat->status = status;
+    if (finished == GENERATE && result.context_reset) {
+        chat->turns[chat->turn_count - 1].context_reset = true;
+        chat->transcript.width = 0;
+    }
     if (finished == OPEN_MODEL) {
         chat->ready = !result.error;
     }
@@ -508,95 +534,218 @@ static bool submit(Chat *chat, char *line)
     return true;
 }
 
-// Allocate pad rows according to the transcript rather than the full scrollback limit.
-static size_t display_rows(const char *bytes, size_t length, int columns)
+// Each row points into the stored turn text. Only visible rows are drawn.
+static bool add_transcript_line(Transcript *view, int turn, LinePart part, uint32_t offset)
 {
-    size_t rows = 1;
-    size_t cells = 0;
-    for (size_t i = 0; i < length; ++i) {
-        if (bytes[i] == '\n') {
-            rows += 3 + cells / (size_t)(columns - 1);
-            cells = 0;
-        } else {
-            cells += bytes[i] == '\t' ? 8 : 1;
+    if (view->count == view->capacity) {
+        if (view->capacity > INT_MAX / 2 || (size_t)view->capacity > SIZE_MAX / sizeof(*view->lines) / 2) {
+            return false;
+        }
+        const int capacity = view->capacity ? 2 * view->capacity : 32;
+        TranscriptLine *lines = realloc(view->lines, sizeof(*lines) * (size_t)capacity);
+        if (!lines) {
+            return false;
+        }
+        view->lines = lines;
+        view->capacity = capacity;
+    }
+    view->lines[view->count++] = (TranscriptLine){ .offset = offset, .turn = turn, .part = part };
+    view->column = 0;
+    return true;
+}
+
+static size_t transcript_character(const char *text, size_t length, wchar_t *ch)
+{
+    const unsigned char byte = (unsigned char)*text;
+    if (byte < 128) {
+        *ch = (byte >= ' ' && byte < 127) || byte == '\t' || byte == '\n' ? byte : L'?';
+        return 1;
+    }
+    mbstate_t state = {0};
+    const size_t bytes = mbrtowc(ch, text, length, &state);
+    if (bytes == (size_t)-2) {
+        return 0;
+    }
+    if (bytes == (size_t)-1) {
+        *ch = L'?';
+        return 1;
+    }
+    if (!iswprint(*ch)) {
+        *ch = L'?';
+    }
+    return bytes;
+}
+
+static int transcript_cells(wchar_t ch, int column, int width)
+{
+    if (ch == L'\t') {
+        const int spaces = 8 - column % 8;
+        return spaces < width - column ? spaces : width - column;
+    }
+    const int cells = ch < 128 ? 1 : wcwidth(ch);
+    return cells < 0 ? 1 : cells;
+}
+
+static bool layout_text(Transcript *view, const char *text, size_t length, uint32_t *offset, bool final)
+{
+    if (length > UINT32_MAX) {
+        return false;
+    }
+    while (*offset < length) {
+        wchar_t ch;
+        size_t bytes = transcript_character(text + *offset, length - *offset, &ch);
+        if (!bytes) {
+            if (!final) {
+                break;
+            }
+            ch = L'?';
+            bytes = 1;
+        }
+        const TranscriptLine line = view->lines[view->count - 1];
+        if (ch == L'\n') {
+            *offset += (uint32_t)bytes;
+            if (!add_transcript_line(view, line.turn, line.part, *offset)) {
+                return false;
+            }
+            continue;
+        }
+        int cells = transcript_cells(ch, view->column, view->width);
+        if (cells > view->width - view->column || (ch == L'\t' && view->column == view->width)) {
+            if (!add_transcript_line(view, line.turn, line.part, *offset)) {
+                return false;
+            }
+            cells = transcript_cells(ch, 0, view->width);
+        }
+        view->column += cells;
+        view->lines[view->count - 1].length += (uint32_t)bytes;
+        *offset += (uint32_t)bytes;
+    }
+    return true;
+}
+
+static bool layout_transcript(Chat *chat)
+{
+    Transcript *view = &chat->transcript;
+    // Finish the previous reply before indexing any newly queued turn.
+    int turn = view->laid_out_turns - 1;
+    if (turn >= 0) {
+        const Text *reply = &chat->turns[turn].reply;
+        if (!layout_text(view, reply->bytes, reply->length, &view->reply_offset,
+                         view->laid_out_turns < chat->turn_count || chat->job != GENERATE)) {
+            return false;
         }
     }
-    return rows + cells / (size_t)(columns - 1);
+    while (view->laid_out_turns < chat->turn_count) {
+        turn = view->laid_out_turns;
+        const Turn *message = &chat->turns[turn];
+        uint32_t offset = 0;
+        if ((turn && !add_transcript_line(view, turn, BLANK_LINE, 0)) ||
+            (message->context_reset && !add_transcript_line(view, turn, CONTEXT_RESET_LINE, 0)) ||
+            !add_transcript_line(view, turn, USER_LABEL, 0) ||
+            !add_transcript_line(view, turn, QUESTION_LINE, 0) ||
+            !layout_text(view, message->question, strlen(message->question), &offset, true) ||
+            !add_transcript_line(view, turn, BLANK_LINE, 0) ||
+            !add_transcript_line(view, turn, ASSISTANT_LABEL, 0) ||
+            !add_transcript_line(view, turn, REPLY_LINE, 0)) {
+            return false;
+        }
+        view->reply_offset = 0;
+        ++view->laid_out_turns;
+        if (!layout_text(view, message->reply.bytes, message->reply.length, &view->reply_offset,
+                         view->laid_out_turns < chat->turn_count || chat->job != GENERATE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void paint_transcript_line(const Chat *chat, const TranscriptLine *line, int width)
+{
+    if (line->part == BLANK_LINE) {
+        return;
+    }
+    if (line->part != QUESTION_LINE && line->part != REPLY_LINE) {
+        const char *label = line->part == USER_LABEL ? "You" :
+                            line->part == ASSISTANT_LABEL ? "Assistant" : "Context reset";
+        attron(A_BOLD);
+        addnstr(label, width);
+        attroff(A_BOLD);
+        return;
+    }
+    if (!line->length) {
+        return;
+    }
+    const Turn *turn = &chat->turns[line->turn];
+    const char *text = (line->part == QUESTION_LINE ? turn->question : turn->reply.bytes) + line->offset;
+    wchar_t buffer[TRANSCRIPT_COLUMNS];
+    int buffered = 0;
+    int column = 0;
+    for (size_t offset = 0; offset < line->length;) {
+        wchar_t ch;
+        const size_t bytes = transcript_character(text + offset, line->length - offset, &ch);
+        if (!bytes) {
+            ch = L'?';
+        }
+        offset += bytes ? bytes : 1;
+        const int cells = transcript_cells(ch, column, width);
+        column += cells;
+        if (ch == L'\t') {
+            for (int space = 0; space < cells; ++space) {
+                buffer[buffered++] = L' ';
+            }
+        } else {
+            buffer[buffered++] = ch;
+        }
+        // Keep room for the spaces from the next tab.
+        if (buffered > TRANSCRIPT_COLUMNS - 8) {
+            addnwstr(buffer, buffered);
+            buffered = 0;
+        }
+    }
+    if (buffered) {
+        addnwstr(buffer, buffered);
+    }
 }
 
 static void paint_transcript(Chat *chat, int columns, int height)
 {
-    if (!chat->turn_count || columns < 2 || height <= 0) {
+    Transcript *view = &chat->transcript;
+    const int width = columns - 1 < TRANSCRIPT_COLUMNS ? columns - 1 : TRANSCRIPT_COLUMNS;
+    if (view->width != width) {
+        view->count = view->column = view->laid_out_turns = 0;
+        view->width = width;
+        view->painted_top = -1;
+    }
+    const int old_count = view->count;
+    const uint32_t old_offset = view->reply_offset;
+    if (!layout_transcript(chat)) {
+        view->width = 0;
+        for (int row = 0; row < height; ++row) {
+            move(HEADER_ROWS + row, 0);
+            clrtoeol();
+        }
+        mvaddnstr(HEADER_ROWS, 0, "Insufficient memory to lay out the transcript.", width);
         return;
     }
-    bool rebuild = chat->rebuild;
-    const int width = columns < 240 ? columns : 240;
-    if (!chat->pad || getmaxx(chat->pad) != width) {
-        if (chat->pad) {
-            delwin(chat->pad);
-        }
-        chat->pad = newpad(32, width);
-        rebuild = true;
-    }
-    WINDOW *pad = chat->pad;
-    if (!pad) {
-        return;
-    }
-
-    if (rebuild || chat->reply_changed) {
-        const int start = rebuild ? 0 : chat->turn_count - 1;
-        size_t rows = 8 + (rebuild ? 0 : (size_t)chat->reply_row);
-        for (int i = start; i < chat->turn_count; ++i) {
-            const Turn *turn = &chat->turns[i];
-            if (rebuild) {
-                rows += 8 + display_rows(turn->question, strlen(turn->question), width);
-            }
-            rows += display_rows(turn->reply.bytes, turn->reply.length, width);
-        }
-        const int allocated = getmaxy(pad);
-        if (rows > (size_t)allocated && allocated < MAX_PAD_ROWS) {
-            const size_t grown = (size_t)allocated * 3 / 2;
-            rows = rows > grown ? rows : grown;
-            wresize(pad, rows < MAX_PAD_ROWS ? (int)rows : MAX_PAD_ROWS, width);
-        }
-        if (rebuild) {
-            werase(pad);
-        } else {
-            for (int row = chat->reply_row; row < chat->transcript_rows; ++row) {
-                wmove(pad, row, 0);
-                wclrtoeol(pad);
-            }
-            wmove(pad, chat->reply_row, 0);
-        }
-        for (int i = start; i < chat->turn_count; ++i) {
-            const Turn *turn = &chat->turns[i];
-            if (rebuild) {
-                if (i) {
-                    waddstr(pad, "\n\n");
-                }
-                wattron(pad, A_BOLD);
-                waddstr(pad, "You\n");
-                wattroff(pad, A_BOLD);
-                waddstr(pad, turn->question);
-                wattron(pad, A_BOLD);
-                waddstr(pad, "\n\nAssistant\n");
-                wattroff(pad, A_BOLD);
-                chat->reply_row = getcury(pad);
-            }
-            if (turn->reply.length) {
-                waddstr(pad, turn->reply.bytes);
-            }
-        }
-        chat->transcript_rows = getcury(pad) + 1;
-        chat->rebuild = false;
-        chat->reply_changed = false;
-    }
-    const int bottom = chat->transcript_rows > height ? chat->transcript_rows - height : 0;
+    const int bottom = view->count > height ? view->count - height : 0;
     const int top = chat->scroll < 0 || chat->scroll > bottom ? bottom : chat->scroll;
-    const int visible = chat->transcript_rows - top < height ? chat->transcript_rows - top : height;
-    if (visible > 0) {
-        copywin(pad, stdscr, top, 0, HEADER_ROWS, 0, HEADER_ROWS + visible - 1, width - 1, FALSE);
+    int first = 0;
+    if (top == view->painted_top && height == view->painted_height) {
+        if (old_count == view->count && old_offset == view->reply_offset) {
+            return;
+        }
+        const int tail = old_count ? old_count - 1 : 0;
+        first = tail > top ? tail - top : 0;
     }
+    for (int row = first; row < height; ++row) {
+        move(HEADER_ROWS + row, 0);
+        clrtoeol();
+        if (top + row < view->count) {
+            paint_transcript_line(chat, &view->lines[top + row], width);
+        }
+    }
+    view->painted_top = top;
+    view->painted_height = height;
 }
 
 static const char *const help_text[] = {
@@ -734,18 +883,42 @@ static void render_chat(Chat *chat)
 {
     int rows, columns;
     getmaxyx(stdscr, rows, columns);
-    erase();
     if (rows <= HEADER_ROWS + FOOTER_ROWS || columns < 4) {
+        erase();
+        chat->transcript.painted_top = -1;
         addnstr("Resize the terminal", columns);
         refresh();
         return;
     }
 
+    const bool welcome = !chat->ready && chat->job == NO_JOB && !chat->turn_count;
+    if (chat->help || chat->show_status || welcome) {
+        erase();
+        chat->transcript.painted_top = -1;
+    } else {
+        for (int row = 0; row < HEADER_ROWS - 1; ++row) {
+            move(row, 0);
+            clrtoeol();
+        }
+        for (int row = rows - FOOTER_ROWS; row < rows; ++row) {
+            move(row, 0);
+            clrtoeol();
+        }
+    }
     const char *name = chat->model ? strrchr(chat->model, '/') : NULL;
     name = name ? name + 1 : chat->model;
     attron(A_BOLD);
     move(0, 0);
-    add_clipped(name ? name : "LFM3ngine", columns > 48 ? columns / 2 : columns / 3);
+    const bool nearly_full = chat->ready && chat->job == NO_JOB && chat->status.context > 0 &&
+        chat->status.used_tokens >= chat->status.context - chat->status.context / 8;
+    if (nearly_full && columns < 36) {
+        add_clipped("Context nearly full", columns - 1);
+    } else {
+        add_clipped(name ? name : "LFM3ngine", columns > 48 ? columns / 2 : columns / 3);
+        if (nearly_full) {
+            add_clipped(" | Context nearly full", columns - 1 - getcurx(stdscr));
+        }
+    }
     if (chat->notice) {
         add_clipped(" | ", columns - 1 - getcurx(stdscr));
         add_clipped(chat->notice, columns - 1 - getcurx(stdscr));
@@ -767,7 +940,6 @@ static void render_chat(Chat *chat)
     mvhline(HEADER_ROWS - 1, 0, ACS_HLINE, columns);
 
     const int height = rows - HEADER_ROWS - FOOTER_ROWS;
-    const bool welcome = !chat->ready && chat->job == NO_JOB && !chat->turn_count;
     if (chat->help) {
         paint_help(chat, columns, height);
     } else if (chat->show_status) {
@@ -832,12 +1004,16 @@ static void read_key(Chat *chat, int kind, wint_t key)
     if (kind == KEY_CODE_YES) {
         switch (key) {
         case KEY_RESIZE:
-            chat->rebuild = true;
+            chat->transcript.painted_top = -1;
             return;
         case KEY_PPAGE:
         case KEY_NPAGE: {
             const int page = getmaxy(stdscr) - HEADER_ROWS - FOOTER_ROWS;
-            const int bottom = chat->transcript_rows > page ? chat->transcript_rows - page : 0;
+            if (page <= 0) {
+                return;
+            }
+            const int count = chat->transcript.count;
+            const int bottom = count > page ? count - page : 0;
             const int current = chat->scroll < 0 || chat->scroll > bottom ? bottom : chat->scroll;
             const int next = current + (key == KEY_PPAGE ? -page : page);
             chat->scroll = next >= bottom ? -1 : next > 0 ? next : 0;
@@ -987,7 +1163,7 @@ int mini_terminal_chat(MiniOptions options, MiniModelPreference *preference)
     while (!chat.quit && !atomic_load_explicit(&interrupted, memory_order_relaxed)) {
         if (atomic_exchange_explicit(&resize_requested, false, memory_order_relaxed) &&
                 update_terminal_size()) {
-            chat.rebuild = true;
+            chat.transcript.painted_top = -1;
             redraw = true;
         }
         const Job previous_job = chat.job;

@@ -25,15 +25,18 @@ The application sources are C11. Building the bundled llama.cpp dependency
 requires C++. A C ABI accessor in the adapted dependency exposes its graph
 scheduler so the C engine can discard unused scratch pages.
 The bundled source archive contains the LFM3 model implementation and the
-GGML CPU backend, including its architecture-specific kernels.
+GGML CPU backend, including its architecture-specific kernels. The linked
+module uses the built-in CPU device.
 The ncurses interface starts its worker on demand and displays the model's
 Markdown as plain text. A build with `MINI_TERMINAL_UI=OFF` uses the
 line-oriented interface for all input and removes the ncurses dependency.
 The worker owns the engine and serializes loading, generation, reset, and
 shutdown. It closes the current model before opening another. The terminal
-loop draws the transcript and handles input while the worker runs. The
-interface uses an atomic cancellation flag to stop a response. When input
-or output is redirected, the chat reads and processes questions synchronously.
+loop indexes wrapped lines by offsets into the turn text and draws the
+visible part of the transcript while the worker runs. Streaming adds to
+that index from the last processed byte. The interface uses an atomic
+cancellation flag to stop a response. When input or output is redirected,
+the chat reads and processes questions synchronously.
 
 The engine decodes each question into the conversation sequence, including
 LFM3's empty reasoning block, then shares that prefix with a temporary
@@ -42,6 +45,6 @@ engine keeps its decoded attention and convolution state for the next turn.
 If the reply contains hidden reasoning, the engine keeps the state from
 before generation and replays the visible tokens with the next question.
 When the turn needs more room or the caller requests a reset, the engine
-clears the context.
+clears the context. The terminal marks automatic resets in the transcript.
 
 Git ignores build directories, GGUF files and the local model preference.

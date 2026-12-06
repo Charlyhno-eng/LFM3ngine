@@ -111,6 +111,12 @@ AVX-512BW and F16C CPU build, and four inference threads, budgets of
 conversation. Short requests in that mode also use Q8_0. Context budgets
 below 8,192 tokens use F16. [CPU benchmark results](optimization/lfm3-attention-cache-2026-11-27.md)
 
+The terminal shows a warning when a completed reply leaves at most one
+eighth of the context free. A sufficiently large next question can also
+trigger a reset directly. A **Context reset** marker in the transcript
+identifies where the model lost access to the preceding conversation.
+Earlier turns remain available in the terminal scrollback.
+
 If CMake reports that the project has moved, configure a fresh build
 directory with `-B`. The cache stores absolute paths.
 
