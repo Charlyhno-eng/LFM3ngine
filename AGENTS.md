@@ -23,4 +23,4 @@ Keep RAM usage as low as possible, especially at the terminal welcome screen. De
 - Keep the root `README.md` limited to the banner, the project title, a brief description, the model download link, the installation and launch commands in that order, and the `/model` command.
 - Store all other project documentation as Markdown under `docs/`.
 - Use the [documentation index](docs/README.md) to find the Linux usage and architecture guides.
-- Store all performance and optimization documentation under `docs/optimization/`. Record what changed, the benchmark conditions, the before-and-after results, and whether the change was kept.
+- For performance work, read [the optimization summary](docs/optimization/README.md) first. Open individual reports only when their experiment is relevant. Keep performance notes under `docs/optimization/` and update the summary with the change, benchmark conditions, before/after results and decision.

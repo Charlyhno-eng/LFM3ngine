@@ -1,5 +1,5 @@
 # The pinned llama.cpp release builds every model implementation by default.
-# Keep its shared loader and kernels and replace only its model factory.
+# Keep its shared loader and kernels and narrow its architecture dispatch.
 function(mini_restrict_llama_to_lfm3 target)
     get_target_property(source_dir ${target} SOURCE_DIR)
     get_target_property(sources ${target} SOURCES)
@@ -23,8 +23,48 @@ function(mini_restrict_llama_to_lfm3 target)
     return new llama_model_lfm3(params);
 }
 ]=])
+    set(model_code "${before_factory}${factory}${after_factory}")
+    set(memory_signature "llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {")
+    set(graph_signature "\nggml_cgraph * llama_model::build_graph(")
+    string(FIND "${model_code}" "${memory_signature}" memory_start)
+    string(FIND "${model_code}" "${graph_signature}" memory_end)
+    if(memory_start EQUAL -1 OR memory_end LESS_EQUAL memory_start OR
+            NOT model_code MATCHES "res = new llama_memory_hybrid_iswa")
+        message(FATAL_ERROR "Review LFM3 memory creation when updating llama.cpp.")
+    endif()
+    string(SUBSTRING "${model_code}" 0 ${memory_start} before_memory)
+    string(SUBSTRING "${model_code}" ${memory_end} -1 after_memory)
+    set(memory [=[
+    // The non-causal decision graph processes the full prompt without state.
+    if (!hparams.causal_attn) {
+        return nullptr;
+    }
+
+    // LFM3 always combines sliding-window attention with short convolution.
+    return new llama_memory_hybrid_iswa(
+            /* model             */ *this,
+            /* no_alloc          */ params.no_alloc,
+            /* attn_type_k       */ params.type_k,
+            /* attn_type_v       */ params.type_v,
+            /* attn_v_trans      */ !cparams.flash_attn,
+            /* attn_swa_full     */ params.swa_full,
+            /* attn_kv_size      */ cparams.n_ctx_seq,
+            /* attn_n_ubatch     */ cparams.n_ubatch,
+            /* recurrent_type_r  */ GGML_TYPE_F32,
+            /* recurrent_type_s  */ GGML_TYPE_F32,
+            /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+            /* n_seq_max         */ cparams.n_seq_max,
+            /* n_rs_seq          */ cparams.n_rs_seq,
+            /* offload           */ cparams.offload_kqv,
+            /* unified           */ cparams.kv_unified,
+            /* filter_attn       */ nullptr,
+            /* filter_recr       */ nullptr);
+}
+]=])
+
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-model-lfm3.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${before_factory}${factory}${after_factory}" @ONLY)
+    file(CONFIGURE OUTPUT "${generated_source}"
+        CONTENT "${before_memory}${memory_signature}\n${memory}${after_memory}" @ONLY)
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
     list(REMOVE_ITEM sources "llama-model.cpp")
@@ -41,57 +81,33 @@ function(mini_compact_llama_bpe target)
 
     set(ranks_start "    struct pair_hash {")
     set(ranks_end "    std::unordered_map<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks;\n")
-    set(find_rank "pimpl->bpe_ranks.find(std::make_pair(token_left, token_right))")
-    set(write_merge "pair.first.first + \" \" + pair.first.second")
+    set(find_rank [=[    auto it = pimpl->bpe_ranks.find(std::make_pair(token_left, token_right));
+    if (it == pimpl->bpe_ranks.end()) {
+        return -1;
+    }
+
+    return it->second;]=])
+    set(serialize_start "    int max_rank = -1;\n    for (const auto & pair : pimpl->bpe_ranks)")
+    set(serialize_end "\n}\n\nstd::vector<char> llama_vocab::get_precompiled_charsmap")
     string(FIND "${vocab_code}" "${ranks_start}" start)
     string(FIND "${vocab_code}" "${ranks_end}" end)
     string(FIND "${vocab_code}" "${find_rank}" lookup)
-    string(FIND "${vocab_code}" "${write_merge}" serialization)
+    string(FIND "${vocab_code}" "${serialize_start}" serial_start)
+    string(FIND "${vocab_code}" "${serialize_end}" serial_end)
     if(NOT vocab_source IN_LIST sources OR start EQUAL -1 OR end LESS_EQUAL start
-            OR lookup EQUAL -1 OR serialization EQUAL -1)
+            OR lookup EQUAL -1 OR serial_start EQUAL -1 OR serial_end LESS_EQUAL serial_start)
         message(FATAL_ERROR "Review BPE merge storage when updating llama.cpp.")
     endif()
 
-    set(compact_ranks [=[    // Store merge spelling once. The views stay valid for the lifetime of the ranks.
-    std::vector<char> bpe_merge_text;
-    using bpe_pair = std::pair<std::string_view, std::string_view>;
-    struct pair_hash {
-        size_t operator()(const bpe_pair & key) const {
-            const std::hash<std::string_view> hash;
-            return hash(key.first) ^ (hash(key.second) << 1);
-        }
-    };
-    std::unordered_map<bpe_pair, int, pair_hash> bpe_ranks;
+    string(SUBSTRING "${vocab_code}" 0 ${serial_start} before)
+    string(SUBSTRING "${vocab_code}" ${serial_end} -1 after)
+    set(vocab_code "${before}    return pimpl->bpe_ranks.serialize();${after}")
 
-    void load_bpe_ranks(const gguf_context * ctx, int merges_keyidx) {
-        const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
-        size_t bytes = 0;
-        for (int i = 0; i < n_merges; ++i) {
-            bytes += strlen(gguf_get_arr_str(ctx, merges_keyidx, i)) + 1;
-        }
-        bpe_merge_text.resize(bytes);
-        bpe_ranks.reserve(n_merges);
-        char * next = bpe_merge_text.data();
-        for (int i = 0; i < n_merges; ++i) {
-            const char * word = gguf_get_arr_str(ctx, merges_keyidx, i);
-            const size_t length = strlen(word);
-            memcpy(next, word, length + 1);
-            const char * sep = length ? strchr(next + 1, ' ') : nullptr;
-            bpe_pair key;
-            if (sep) {
-                key.first = std::string_view(next, sep - next);
-                key.second = std::string_view(sep + 1, next + length - sep - 1);
-            }
-            bpe_ranks.emplace(key, i);
-            next += length + 1;
-        }
-    }
-]=])
     string(LENGTH "${ranks_end}" length)
     math(EXPR end "${end} + ${length}")
     string(SUBSTRING "${vocab_code}" 0 ${start} before)
     string(SUBSTRING "${vocab_code}" ${end} -1 after)
-    set(vocab_code "${before}${compact_ranks}${after}")
+    set(vocab_code "${before}    mini_bpe_merges bpe_ranks;\n${after}")
 
     set(load_start "                const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);")
     set(load_end "                    bpe_ranks.emplace(std::make_pair(std::move(first), std::move(second)), i);\n                }")
@@ -105,19 +121,59 @@ function(mini_compact_llama_bpe target)
         math(EXPR end "${end} + ${length}")
         string(SUBSTRING "${vocab_code}" 0 ${start} before)
         string(SUBSTRING "${vocab_code}" ${end} -1 after)
-        set(vocab_code "${before}                load_bpe_ranks(ctx, merges_keyidx);${after}")
+        set(vocab_code "${before}                bpe_ranks.load(ctx, merges_keyidx);${after}")
     endforeach()
-    string(REPLACE "${find_rank}" "pimpl->bpe_ranks.find({token_left, token_right})" vocab_code "${vocab_code}")
-    string(REPLACE "${write_merge}" "std::string(pair.first.first).append(\" \").append(pair.first.second)"
-        vocab_code "${vocab_code}")
+    string(REPLACE "${find_rank}" "    return pimpl->bpe_ranks.rank(token_left, token_right);" vocab_code "${vocab_code}")
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-vocab-mini.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "#include <string_view>\n${vocab_code}" @ONLY)
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "#include \"lfm3_bpe_merges.h\"\n${vocab_code}" @ONLY)
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
-        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
     list(REMOVE_ITEM sources "${vocab_source}")
     list(APPEND sources "${generated_source}")
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
+function(mini_static_llama_metadata target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    set(arch_source "llama-arch.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${arch_source}")
+    file(READ "${source_dir}/${arch_source}" code)
+    if(NOT arch_source IN_LIST sources)
+        message(FATAL_ERROR "Review the GGUF metadata tables when updating llama.cpp.")
+    endif()
+
+    mini_replace_pinned_source(code "static const std::map<llm_kv, const char *> LLM_KV_NAMES"
+        "static constexpr mini_metadata_table<llm_kv, const char *, LLM_KV_DENSE_3_FEAT_OUT> LLM_KV_NAMES")
+    mini_replace_pinned_source(code "static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES"
+        "static constexpr mini_metadata_table<llm_tensor, const char *, LLM_TENSOR_ATTN_V_EXPS> LLM_TENSOR_NAMES")
+    mini_replace_pinned_source(code "static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS"
+        "static constexpr mini_metadata_table<llm_tensor, llm_tensor_info, LLM_TENSOR_ATTN_V_EXPS> LLM_TENSOR_INFOS")
+    mini_replace_pinned_source(code "LLM_TENSOR_NAMES.find(tensor) == LLM_TENSOR_NAMES.end()"
+        "!LLM_TENSOR_NAMES.contains(tensor)")
+
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-arch-mini.cpp")
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "#include \"lfm3_metadata_table.h\"\n${code}" @ONLY)
+    set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
+    list(REMOVE_ITEM sources "${arch_source}")
+    list(APPEND sources "${generated_source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+endfunction()
+
+function(mini_size_optimize_model_loader target)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    # Keep throughput-oriented settings for graph execution, sampling and the CPU kernels.
+    set_source_files_properties(
+        "${CMAKE_CURRENT_BINARY_DIR}/llama-model-lfm3.cpp"
+        "${CMAKE_CURRENT_BINARY_DIR}/llama-arch-mini.cpp"
+        "${source_dir}/llama-io.cpp"
+        "${source_dir}/llama-mmap.cpp"
+        "${source_dir}/llama-model-loader.cpp"
+        TARGET_DIRECTORY ${target} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
 endfunction()
 
 function(mini_expose_llama_scheduler target)
@@ -635,10 +691,10 @@ function(mini_tune_x86_k_quants target)
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
-function(mini_replace_attention_code variable before after)
+function(mini_replace_pinned_source variable before after)
     string(FIND "${${variable}}" "${before}" position)
     if(position EQUAL -1)
-        message(FATAL_ERROR "Review the LFM3 attention kernels when updating llama.cpp.")
+        message(FATAL_ERROR "Review the pinned llama.cpp source replacement: ${before}")
     endif()
     string(REPLACE "${before}" "${after}" code "${${variable}}")
     set(${variable} "${code}" PARENT_SCOPE)
@@ -731,7 +787,7 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
 
 ]=])
     set(insert "// ggml_compute_forward_dup\n")
-    mini_replace_attention_code(code "${insert}" "${kernel}${insert}")
+    mini_replace_pinned_source(code "${insert}" "${kernel}${insert}")
 
     set(before [=[                if (v_to_float) {
                     v_to_float(v_data, V32, DV);]=])
@@ -742,7 +798,7 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
 #endif
                 if (v_to_float) {
                     v_to_float(v_data, V32, DV);]=])
-    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_pinned_source(code "${before}" "${after}")
 
     set(before "    const ggml_type kv_type = k->type;\n")
     set(after [=[    const ggml_type kv_type = k->type;
@@ -750,7 +806,7 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
         kv_type == GGML_TYPE_Q8_0 ? ggml_get_type_traits(kv_type)->to_float : nullptr;
     float expanded_k[128];
 ]=])
-    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_pinned_source(code "${before}" "${after}")
 
     set(before [=[                } else {
                     const float * k_f32_src = (const float *)k_data;]=])
@@ -761,7 +817,7 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
                     }
                 } else {
                     const float * k_f32_src = (const float *)k_data;]=])
-    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_pinned_source(code "${before}" "${after}")
 
     set(before [=[                } else {
                     memcpy(V32 + tk * DV, v_data, DV * sizeof(float));]=])
@@ -769,20 +825,20 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
                     expand_q8(v_data, V32 + tk * DV, DV);
                 } else {
                     memcpy(V32 + tk * DV, v_data, DV * sizeof(float));]=])
-    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_pinned_source(code "${before}" "${after}")
 
     set(before [=[    const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16]=])
     set(after [=[    const bool kv_supports_tiling = k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16 ||
         (MINI_Q8_ATTENTION_KERNEL && k->type == GGML_TYPE_Q8_0 && DK == 128 && DV == 128);
     const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_supports_tiling]=])
-    mini_replace_attention_code(code "${before}" "${after}")
-    mini_replace_attention_code(code "                                kv_is_f32_or_f16 &&"
+    mini_replace_pinned_source(code "${before}" "${after}")
+    mini_replace_pinned_source(code "                                kv_is_f32_or_f16 &&"
                                      "                                kv_supports_tiling &&")
 
     set(grouped_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
     set(insert "#include \"vec.h\"\n")
-    mini_replace_attention_code(code "${insert}"
+    mini_replace_pinned_source(code "${insert}"
         "${insert}#include \"lfm3_f16_attention.h\"\n#include \"lfm3_q8_attention.h\"\n#include \"lfm3_short_decode.h\"\n")
 
     set(before "    if (use_split_kv_path) {")
@@ -797,7 +853,7 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
 #endif
 
     if (use_split_kv_path) {]=])
-    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_pinned_source(code "${before}" "${after}")
 
     set(before [=[        if (ic_start < nek1) {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
@@ -830,17 +886,17 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
                         chunk_partials, partial_stride);
                 }
             }]=])
-    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_pinned_source(code "${before}" "${after}")
     set(before [=[        } else {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
                 float * q_partials = chunk_partials + q_head * partial_stride;]=])
     set(after [=[        } else if (!f16_grouped && !q8_short) {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
                 float * q_partials = chunk_partials + q_head * partial_stride;]=])
-    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_pinned_source(code "${before}" "${after}")
 
     set(insert "// Reduction function: combines partial results across KV chunks\n")
-    mini_replace_attention_code(code "${insert}"
+    mini_replace_pinned_source(code "${insert}"
         "#include \"lfm3_q8_prefill.inc\"\n\n${insert}")
 
     set(before [=[        // total rows in q
@@ -849,7 +905,7 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
         const int64_t grouped_tiles = query_tiles * nek2;
         const bool group_prefill = !use_ref && grouped_tiles >= nth && mini_q8_can_group_prefill(dst);
         const int64_t nr = group_prefill ? grouped_tiles : neq1*neq2*neq3;]=])
-    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_pinned_source(code "${before}" "${after}")
 
     set(before [=[            if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);]=])
@@ -857,7 +913,7 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
                 mini_q8_group_prefill(params, dst, ir0, ir1);
             } else if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);]=])
-    mini_replace_attention_code(code "${before}" "${after}")
+    mini_replace_pinned_source(code "${before}" "${after}")
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-ops-lfm3.cpp")
     file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${code}" @ONLY)

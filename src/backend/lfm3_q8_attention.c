@@ -25,7 +25,7 @@ static inline __m512i mini_q8_join_queries(const block_q8_0 *first, const block_
 }
 
 enum { group_size = 4, head_size = 128, blocks = head_size / QK8_0 };
-enum { max_kv_heads = 4, tile_size = 256, partial_size = 2 + head_size };
+enum { max_kv_heads = 4, tile_size = 256, wide_tile_size = 32, partial_size = 2 + head_size };
 struct attention_group {
     __m512i queries[blocks][group_size / 2];
     __m512i corrections[blocks][group_size / 2];
@@ -84,6 +84,70 @@ static inline __m128 mini_q8_exp4(__m128 x)
     return _mm_loadu_ps(values);
 }
 
+static inline __m256 mini_q8_exp8(__m256 x)
+{
+    // Reduce exp(x) to 2^exponent * exp(r), with |r| <= log(2)/2.
+    const __m512d input = _mm512_cvtps_pd(x);
+    const __m512d exponent = _mm512_roundscale_pd(_mm512_mul_pd(input, _mm512_set1_pd(0x1.71547652b82fep+0)),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512d r = _mm512_fnmadd_pd(exponent, _mm512_set1_pd(0x1.62e42fefa39efp-1), input);
+    const __m512d square = _mm512_mul_pd(r, r);
+    const __m512d fourth = _mm512_mul_pd(square, square);
+    // Seventh-degree Chebyshev interpolant on [-log(2)/2, log(2)/2].
+    const __m512d p0 = _mm512_fmadd_pd(r,
+        _mm512_set1_pd(0x1.fffffffff6107p-1), _mm512_set1_pd(0x1.ffffffffa713dp-1));
+    const __m512d p1 = _mm512_fmadd_pd(r,
+        _mm512_set1_pd(0x1.5555557e8093ep-3), _mm512_set1_pd(0x1.0000005c89a11p-1));
+    const __m512d p2 = _mm512_fmadd_pd(r,
+        _mm512_set1_pd(0x1.1110a6126b81fp-7), _mm512_set1_pd(0x1.555464a14e0e9p-5));
+    const __m512d p3 = _mm512_fmadd_pd(r,
+        _mm512_set1_pd(0x1.a17e0583140c1p-13), _mm512_set1_pd(0x1.6da752d72cd8cp-10));
+    const __m512d low = _mm512_fmadd_pd(square, p1, p0);
+    const __m512d high = _mm512_fmadd_pd(square, p3, p2);
+    const __m512d mantissa = _mm512_fmadd_pd(fourth, high, low);
+    const __m512d wide = _mm512_scalef_pd(mantissa, exponent);
+    const __m256 rounded = _mm512_cvtpd_ps(wide);
+
+    // A normal float discards 29 bits of the double significand. Use
+    // expf within 1/128 ULP of halfway. This covers the polynomial's
+    // approximation error and the glibc expf nearest-rounding error bound.
+    const int64_t halfway = INT64_C(1) << 28;
+    const int64_t guard = INT64_C(1) << 22;
+    const __m512i discarded = _mm512_and_si512(_mm512_castpd_si512(wide), _mm512_set1_epi64(2 * halfway - 1));
+    const __m512i distance = _mm512_sub_epi64(discarded, _mm512_set1_epi64(halfway - guard));
+    unsigned near_tie = _mm512_cmp_epu64_mask(distance, _mm512_set1_epi64(2 * guard), _MM_CMPINT_LE);
+    if (!near_tie) {
+        return rounded;
+    }
+    float args[2 * group_size];
+    float values[2 * group_size];
+    _mm256_storeu_ps(args, x);
+    _mm256_storeu_ps(values, rounded);
+    do {
+        const int lane = __builtin_ctz(near_tie);
+        values[lane] = expf(args[lane]);
+        near_tie &= near_tie - 1;
+    } while (near_tie);
+    return _mm256_loadu_ps(values);
+}
+
+static inline bool mini_q8_can_pair(__m128 logits, __m128 maxima, __m128 argument)
+{
+    // Keep the original maximum comparison, including when subtracting
+    // nearby logits produces a flushed subnormal.
+    return !_mm_cmp_ps_mask(logits, maxima, _CMP_NLE_UQ) &&
+           !_mm_cmp_ps_mask(argument, _mm_set1_ps(-80.0f), _CMP_NGE_UQ);
+}
+
+static inline void mini_q8_broadcast_weights(__m128 weights, __m512 broadcast[group_size])
+{
+    const __m512 values = _mm512_broadcast_f32x4(weights);
+    broadcast[0] = _mm512_shuffle_ps(values, values, 0x00);
+    broadcast[1] = _mm512_shuffle_ps(values, values, 0x55);
+    broadcast[2] = _mm512_shuffle_ps(values, values, 0xaa);
+    broadcast[3] = _mm512_shuffle_ps(values, values, 0xff);
+}
+
 static inline bool mini_q8_softmax4(struct attention_group *state, const float scores[group_size],
                                    float scale, float mask, __m512 weights[group_size])
 {
@@ -112,12 +176,81 @@ static inline bool mini_q8_softmax4(struct attention_group *state, const float s
             }
         }
     }
-    const __m512 values = _mm512_broadcast_f32x4(value_weights);
-    weights[0] = _mm512_shuffle_ps(values, values, 0x00);
-    weights[1] = _mm512_shuffle_ps(values, values, 0x55);
-    weights[2] = _mm512_shuffle_ps(values, values, 0xaa);
-    weights[3] = _mm512_shuffle_ps(values, values, 0xff);
+    mini_q8_broadcast_weights(value_weights, weights);
     return true;
+}
+#endif
+
+static inline __attribute__((always_inline))
+void mini_q8_attention_scores(const struct attention_group *state, const block_q8_0 *k_row,
+                              __m512i sign_bit, float scores[group_size])
+{
+    __m512 dot[group_size / 2] = {_mm512_setzero_ps(), _mm512_setzero_ps()};
+    for (int block = 0; block < blocks; ++block) {
+        const __m256i *key_bytes = (const __m256i *)(k_row[block].qs);
+        const __m256i biased_key = _mm256_xor_si256(_mm256_loadu_si256(key_bytes),
+                                                  _mm512_castsi512_si256(sign_bit));
+        const __m512i key = _mm512_broadcast_i64x4(biased_key);
+        const __m512 key_scale = _mm512_set1_ps(_cvtsh_ss(k_row[block].d));
+        for (int pair = 0; pair < group_size / 2; ++pair) {
+            const __m512i quant = state->queries[block][pair];
+            const __m512i products = _mm512_dpbusd_epi32(state->corrections[block][pair], key, quant);
+            dot[pair] = _mm512_fmadd_ps(_mm512_mul_ps(key_scale, state->scales[block][pair]),
+                                       _mm512_cvtepi32_ps(products), dot[pair]);
+        }
+    }
+
+    for (int pair = 0; pair < group_size / 2; ++pair) {
+        scores[2 * pair] = mini_q8_dot_sum(_mm512_castps512_ps256(dot[pair]));
+        scores[2 * pair + 1] = mini_q8_dot_sum(
+            _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(dot[pair]), 1)));
+    }
+}
+
+static inline __attribute__((always_inline))
+void mini_q8_attention_values(struct attention_group *state, const block_q8_0 *v_row,
+                              const __m512 weights[group_size])
+{
+    for (int block = 0; block < blocks; ++block) {
+        const __m512 d = _mm512_set1_ps(_cvtsh_ss(v_row[block].d));
+        for (int lane = 0; lane < QK8_0; lane += 16) {
+            const __m128i *value_bytes = (const __m128i *)(v_row[block].qs + lane);
+            const __m128i quant = _mm_loadu_si128(value_bytes);
+            const __m512 values = _mm512_mul_ps(d, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(quant)));
+            for (int h = 0; h < group_size; ++h) {
+                float *out = state->accumulators[h] + block * QK8_0 + lane;
+                _mm512_store_ps(out, _mm512_fmadd_ps(values, weights[h], _mm512_load_ps(out)));
+            }
+        }
+    }
+}
+
+#if MINI_Q8_WIDE_SOFTMAX
+static inline __attribute__((always_inline))
+void mini_q8_attention_value_pair(struct attention_group *state, const block_q8_0 *first,
+                                  const block_q8_0 *second, __m128 first_factors, __m128 second_factors)
+{
+    __m512 first_weights[group_size];
+    __m512 second_weights[group_size];
+    mini_q8_broadcast_weights(first_factors, first_weights);
+    mini_q8_broadcast_weights(second_factors, second_weights);
+    // Keep the two FMAs in position order, with only one load and store of
+    // each accumulator. Neither position changes the softmax maximum.
+    for (int block = 0; block < blocks; ++block) {
+        const __m512 first_scale = _mm512_set1_ps(_cvtsh_ss(first[block].d));
+        const __m512 second_scale = _mm512_set1_ps(_cvtsh_ss(second[block].d));
+        for (int lane = 0; lane < QK8_0; lane += 16) {
+            const __m128i first_quant = _mm_loadu_si128((const __m128i *)(first[block].qs + lane));
+            const __m128i second_quant = _mm_loadu_si128((const __m128i *)(second[block].qs + lane));
+            const __m512 first_values = _mm512_mul_ps(first_scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(first_quant)));
+            const __m512 second_values = _mm512_mul_ps(second_scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(second_quant)));
+            for (int h = 0; h < group_size; ++h) {
+                float *out = state->accumulators[h] + block * QK8_0 + lane;
+                const __m512 previous = _mm512_fmadd_ps(first_values, first_weights[h], _mm512_load_ps(out));
+                _mm512_store_ps(out, _mm512_fmadd_ps(second_values, second_weights[h], previous));
+            }
+        }
+    }
 }
 #endif
 
@@ -138,9 +271,6 @@ void mini_q8_attention_run(
     const struct ggml_tensor *mask = dst->src[3];
     const ggml_fp16_t *mask_row = mask ? mask->data : NULL;
     const float scale = ggml_get_op_params_f32(dst, 0);
-#if !MINI_Q8_WIDE_SOFTMAX
-    (void)wide_softmax;
-#endif
     const ggml_from_float_t quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
     const __m512i sign_bit = _mm512_set1_epi8(-128);
     const __m512i zero = _mm512_setzero_si512();
@@ -168,10 +298,12 @@ void mini_q8_attention_run(
             }
         }
     }
-    // Heads at each position share cache lines. Reuse those lines within a
-    // tile while keeping each head's softmax and accumulation order intact.
-    for (int64_t start = ic_start; start < ic_end; start += tile_size) {
-        const int64_t end = start + tile_size < ic_end ? start + tile_size : ic_end;
+    // Heads at each position share cache lines. For the wide softmax
+    // path, 32 positions keep the K/V working set near 34 KiB for L1 reuse.
+    const int64_t positions_per_tile = wide_softmax ? wide_tile_size : tile_size;
+    for (int64_t start = ic_start; start < ic_end; start += positions_per_tile) {
+        const int64_t limit = start + positions_per_tile;
+        const int64_t end = limit < ic_end ? limit : ic_end;
         for (int64_t group = 0; group < group_count; ++group) {
             struct attention_group *state = &states[group];
             const int64_t kv_head = first_kv_head + group;
@@ -183,28 +315,45 @@ void mini_q8_attention_run(
                     continue;
                 }
 
+                float scores[group_size];
                 const block_q8_0 *k_row = (const block_q8_0 *)(k_base + ic * k->nb[1]);
-                __m512 dot[group_size / 2] = {_mm512_setzero_ps(), _mm512_setzero_ps()};
-                for (int block = 0; block < blocks; ++block) {
-                    const __m256i *key_bytes = (const __m256i *)(k_row[block].qs);
-                    const __m256i biased_key = _mm256_xor_si256(_mm256_loadu_si256(key_bytes),
-                                                              _mm512_castsi512_si256(sign_bit));
-                    const __m512i key = _mm512_broadcast_i64x4(biased_key);
-                    const __m512 key_scale = _mm512_set1_ps(_cvtsh_ss(k_row[block].d));
-                    for (int pair = 0; pair < group_size / 2; ++pair) {
-                        const __m512i quant = state->queries[block][pair];
-                        const __m512i products = _mm512_dpbusd_epi32(state->corrections[block][pair], key, quant);
-                        dot[pair] = _mm512_fmadd_ps(_mm512_mul_ps(key_scale, state->scales[block][pair]),
-                                                   _mm512_cvtepi32_ps(products), dot[pair]);
+                mini_q8_attention_scores(state, k_row, sign_bit, scores);
+
+#if MINI_Q8_WIDE_SOFTMAX
+                // Each head has the same maximum for both positions in
+                // the common case. Share one exponential without changing
+                // the order of the sums or weighted values.
+                if (wide_softmax && ic + 1 < end) {
+                    const float next_mask = mask_row ? _cvtsh_ss(mask_row[ic + 1]) : 0.0f;
+                    const __m128 maxima = _mm_loadu_ps(state->maxima);
+                    const __m128 logit_scale = _mm_set1_ps(scale);
+                    const __m128 logits = _mm_fmadd_ps(_mm_loadu_ps(scores), logit_scale, _mm_set1_ps(mv));
+                    const __m128 argument = _mm_sub_ps(logits, maxima);
+                    if (mini_q8_can_pair(logits, maxima, argument) && next_mask != -INFINITY) {
+                        float next_scores[group_size];
+                        const block_q8_0 *next_k = (const block_q8_0 *)(k_base + (ic + 1) * k->nb[1]);
+                        mini_q8_attention_scores(state, next_k, sign_bit, next_scores);
+                        const __m128 next_logits = _mm_fmadd_ps(_mm_loadu_ps(next_scores), logit_scale,
+                                                               _mm_set1_ps(next_mask));
+                        const __m128 next_argument = _mm_sub_ps(next_logits, maxima);
+                        if (mini_q8_can_pair(next_logits, maxima, next_argument)) {
+                            const __m256 args = _mm256_insertf128_ps(_mm256_castps128_ps256(argument),
+                                                                    next_argument, 1);
+                            const __m256 factors = mini_q8_exp8(args);
+                            const __m128 first = _mm256_castps256_ps128(factors);
+                            const __m128 second = _mm256_extractf128_ps(factors, 1);
+                            const __m128 first_sum = _mm_add_ps(_mm_loadu_ps(state->sums), first);
+                            _mm_storeu_ps(state->sums, _mm_add_ps(first_sum, second));
+
+                            const block_q8_0 *first_v = (const block_q8_0 *)(v_base + ic * v->nb[1]);
+                            const block_q8_0 *second_v = (const block_q8_0 *)(v_base + (ic + 1) * v->nb[1]);
+                            mini_q8_attention_value_pair(state, first_v, second_v, first, second);
+                            ++ic;
+                            continue;
+                        }
                     }
                 }
-
-                float scores[group_size];
-                for (int pair = 0; pair < group_size / 2; ++pair) {
-                    scores[2 * pair] = mini_q8_dot_sum(_mm512_castps512_ps256(dot[pair]));
-                    scores[2 * pair + 1] = mini_q8_dot_sum(
-                        _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(dot[pair]), 1)));
-                }
+#endif
                 __m512 weights[group_size];
 #if MINI_Q8_WIDE_SOFTMAX
                 if (!wide_softmax || !mini_q8_softmax4(state, scores, scale, mv, weights))
@@ -227,18 +376,7 @@ void mini_q8_attention_run(
                 }
 
                 const block_q8_0 *v_row = (const block_q8_0 *)(v_base + ic * v->nb[1]);
-                for (int block = 0; block < blocks; ++block) {
-                    const __m512 d = _mm512_set1_ps(_cvtsh_ss(v_row[block].d));
-                    for (int lane = 0; lane < QK8_0; lane += 16) {
-                        const __m128i *value_bytes = (const __m128i *)(v_row[block].qs + lane);
-                        const __m128i quant = _mm_loadu_si128(value_bytes);
-                        const __m512 values = _mm512_mul_ps(d, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(quant)));
-                        for (int h = 0; h < group_size; ++h) {
-                            float *out = state->accumulators[h] + block * QK8_0 + lane;
-                            _mm512_store_ps(out, _mm512_fmadd_ps(values, weights[h], _mm512_load_ps(out)));
-                        }
-                    }
-                }
+                mini_q8_attention_values(state, v_row, weights);
             }
         }
     }

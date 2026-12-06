@@ -3,6 +3,9 @@
 This report describes the first version, with a scale factor for 64 weight. The current
 engine groups the weights in blocks of 256. [256-weight blocks](lfm3-output-blocks-2026-11-29.md)
 
+The newer kernel is also enabled with one to three threads on supported builds.
+[Low-thread benchmark](lfm3-vocabulary-threads-2026-12-05.md)
+
 LFM3 scores 128,000 tokens at each generation step. The Q6_K matrix that assigns these
 scores weighs 215,040,000 bytes in the GGUF tested. The engine constructs a 2-bit
 representation of this matrix in memory. It presets 512 tokens per thread, then

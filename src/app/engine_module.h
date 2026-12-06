@@ -21,4 +21,7 @@ typedef struct {
 
 extern const MiniEngineApiV4 mini_engine_api_v4;
 
+// The terminal loader may release the module after closing its engine.
+void mini_unload_engine(void);
+
 #endif

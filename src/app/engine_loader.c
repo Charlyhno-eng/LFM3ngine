@@ -3,11 +3,17 @@
 
 #include <dlfcn.h>
 #include <limits.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
-// The line reader or the interactive worker is the sole caller of this API.
+// The line reader and the interactive worker call the API serially.
+// The terminal can unload the module after joining its worker.
 static const MiniEngineApi *api;
+static void *module_handle;
 
 static bool load_engine(const char **error)
 {
@@ -37,12 +43,37 @@ static bool load_engine(const char **error)
         *error = "Incompatible inference engine.";
         return false;
     }
+    module_handle = handle;
     return true;
+}
+
+void mini_unload_engine(void)
+{
+    if (module_handle) {
+        dlclose(module_handle);
+        module_handle = NULL;
+        api = NULL;
+#ifdef __GLIBC__
+        // The module's static tables are freed by dlclose(), after mini_close().
+        malloc_trim(0);
+#endif
+    }
 }
 
 MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const char **error)
 {
-    return (api || load_engine(error)) ? api->open(options, cancel, error) : NULL;
+    if (!api && !load_engine(error)) {
+        return NULL;
+    }
+    MiniEngine *engine = api->open(options, cancel, error);
+    if (!engine) {
+        // Keep the diagnostic valid after releasing the failed load's module.
+        static char diagnostic[128];
+        snprintf(diagnostic, sizeof(diagnostic), "%s", *error);
+        *error = diagnostic;
+        mini_unload_engine();
+    }
+    return engine;
 }
 
 void mini_close(MiniEngine *engine)

@@ -1,18 +1,25 @@
-#define _XOPEN_SOURCE 700
+#define _GNU_SOURCE
 #include "terminal_chat.h"
+#include "engine_module.h"
 #include "terminal_io.h"
 
 #include <curses.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <wctype.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 enum {
     HISTORY_LIMIT = 100,
@@ -43,6 +50,7 @@ typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t request;
     atomic_bool cancel;
+    int wake_fd;
     bool started;
     bool closing;
     Job job;
@@ -95,11 +103,33 @@ typedef struct {
     int history_index;
 } Chat;
 
-static volatile sig_atomic_t interrupted;
+static atomic_int interrupted;
+static atomic_bool resize_requested;
+static atomic_int signal_fd = -1;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2,
+               "Terminal signal flags must be lock-free.");
 
-static void on_exit_signal(int signal)
+static void wake_display(int fd)
 {
-    interrupted = signal;
+    // A full pipe already has a wakeup waiting for the UI.
+    const char wake = 0;
+    while (write(fd, &wake, 1) < 0 && errno == EINTR) {
+    }
+}
+
+static void on_terminal_signal(int signal)
+{
+    const int saved_errno = errno;
+    if (signal == SIGWINCH) {
+        atomic_store_explicit(&resize_requested, true, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&interrupted, signal, memory_order_relaxed);
+    }
+    const int fd = atomic_load_explicit(&signal_fd, memory_order_relaxed);
+    if (fd >= 0) {
+        wake_display(fd);
+    }
+    errno = saved_errno;
 }
 
 static bool append(Text *text, const char *bytes, size_t length)
@@ -138,6 +168,9 @@ static void stream(const char *bytes, size_t length, MiniStats stats, void *opaq
     }
     worker->result.stats = stats;
     pthread_mutex_unlock(&worker->lock);
+    if (stats.tokens == 1) {
+        wake_display(worker->wake_fd);
+    }
 }
 
 static void *run_worker(void *opaque)
@@ -182,6 +215,10 @@ static void *run_worker(void *opaque)
         worker->status = status;
         worker->job = NO_JOB;
         worker->done = true;
+        wake_display(worker->wake_fd);
+        if (job == UNLOAD_MODEL) {
+            break;
+        }
     }
     pthread_mutex_unlock(&worker->lock);
     mini_close(engine);
@@ -323,6 +360,9 @@ static bool receive(Chat *chat)
         chat->notice = "Could not save the model path.";
     }
     if (finished == UNLOAD_MODEL) {
+        pthread_join(worker->thread, NULL);
+        worker->started = false;
+        mini_unload_engine();
         free(chat->model);
         chat->model = NULL;
         chat->ready = false;
@@ -852,7 +892,7 @@ static void read_key(Chat *chat, int kind, wint_t key)
             chat->saved_draft = NULL;
         }
     } else if (kind == OK && key == 3) {
-        interrupted = SIGINT;
+        atomic_store_explicit(&interrupted, SIGINT, memory_order_relaxed);
     } else if (kind == OK && key == 4 && !chat->length) {
         chat->quit = true;
     } else if (kind == OK && key == 1) {
@@ -883,6 +923,16 @@ static void read_key(Chat *chat, int kind, wint_t key)
     }
 }
 
+static bool update_terminal_size(void)
+{
+    struct winsize size;
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &size) != 0 || !size.ws_row || !size.ws_col ||
+            !is_term_resized(size.ws_row, size.ws_col)) {
+        return false;
+    }
+    return resizeterm(size.ws_row, size.ws_col) != ERR;
+}
+
 int mini_terminal_chat(MiniOptions options, MiniModelPreference *preference)
 {
     SCREEN *screen = newterm(NULL, stdout, stdin);
@@ -898,46 +948,84 @@ int mini_terminal_chat(MiniOptions options, MiniModelPreference *preference)
             .options = options,
         },
         .draft = calloc(MINI_QUESTION_BYTES + 1, sizeof(wchar_t)),
-        .resources = mini_resources(),
     };
-    if (!chat.draft || raw() == ERR || noecho() == ERR || keypad(stdscr, TRUE) == ERR) {
+    int wake[2];
+    if (!chat.draft || raw() == ERR || noecho() == ERR || keypad(stdscr, TRUE) == ERR ||
+            pipe2(wake, O_CLOEXEC | O_NONBLOCK) != 0) {
         free(chat.draft);
         endwin();
         delscreen(screen);
         return -1;
     }
     set_escdelay(25);
-    struct sigaction action = { .sa_handler = on_exit_signal };
-    struct sigaction previous_term, previous_hup, previous_int;
+    wtimeout(stdscr, 0);
+#ifdef __GLIBC__
+    // Keep model loading on the same heap as the terminal. The worker
+    // otherwise leaves a separate arena behind after the model is unloaded.
+    mallopt(M_ARENA_MAX, 1);
+#endif
+    chat.worker.wake_fd = wake[1];
+    atomic_store_explicit(&signal_fd, wake[1], memory_order_relaxed);
+    struct sigaction action = { .sa_handler = on_terminal_signal };
+    struct sigaction previous_term, previous_hup, previous_int, previous_winch;
     sigemptyset(&action.sa_mask);
     sigaction(SIGTERM, &action, &previous_term);
     sigaction(SIGHUP, &action, &previous_hup);
     sigaction(SIGINT, &action, &previous_int);
+    sigaction(SIGWINCH, &action, &previous_winch);
 
-    struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+    struct pollfd events[] = {
+        { .fd = STDIN_FILENO, .events = POLLIN },
+        { .fd = wake[0], .events = POLLIN },
+    };
     bool redraw = true;
-    while (!chat.quit && !interrupted) {
+    bool settle_resources = false;
+    chat.resources = mini_resources();
+    while (!chat.quit && !atomic_load_explicit(&interrupted, memory_order_relaxed)) {
+        if (atomic_exchange_explicit(&resize_requested, false, memory_order_relaxed) &&
+                update_terminal_size()) {
+            chat.rebuild = true;
+            redraw = true;
+        }
+        const Job previous_job = chat.job;
         redraw = receive(&chat) || redraw;
-        struct timespec now;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
-            now.tv_sec + now.tv_nsec / 1e9 - chat.resources.wall >= 0.9) {
+        const bool finished = previous_job != NO_JOB && chat.job == NO_JOB;
+        struct timespec current_time;
+        if (finished || ((chat.job != NO_JOB || settle_resources) &&
+                clock_gettime(CLOCK_MONOTONIC, &current_time) == 0 &&
+                current_time.tv_sec + current_time.tv_nsec / 1e9 - chat.resources.wall >= 0.9)) {
             const MiniResources current = mini_resources();
             chat.cpu_percent = mini_cpu_percent(chat.resources, current);
             chat.resources = current;
+            settle_resources = finished;
             redraw = true;
         }
         if (redraw) {
             render_chat(&chat);
             redraw = false;
         }
-        wtimeout(stdscr, chat.job == NO_JOB ? 1000 : STREAM_REFRESH_MS);
         wint_t key;
         const int kind = get_wch(&key);
         if (kind != ERR) {
             read_key(&chat, kind, key);
             redraw = true;
-        } else if (poll(&input, 1, 0) > 0 && (input.revents & (POLLHUP | POLLERR))) {
+            continue;
+        }
+        const int timeout = chat.job != NO_JOB ? STREAM_REFRESH_MS : settle_resources ? 1000 : -1;
+        if (poll(events, 2, timeout) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             break;
+        }
+        if (events[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            break;
+        }
+        if (events[1].revents & POLLIN) {
+            char pending[64];
+            // Read a bounded batch so input keeps getting serviced during resizes.
+            const ssize_t count = read(wake[0], pending, sizeof(pending));
+            (void)count;
         }
     }
     Worker *worker = &chat.worker;
@@ -956,6 +1044,10 @@ int mini_terminal_chat(MiniOptions options, MiniModelPreference *preference)
     sigaction(SIGTERM, &previous_term, NULL);
     sigaction(SIGHUP, &previous_hup, NULL);
     sigaction(SIGINT, &previous_int, NULL);
+    sigaction(SIGWINCH, &previous_winch, NULL);
+    atomic_store_explicit(&signal_fd, -1, memory_order_relaxed);
+    close(wake[1]);
+    close(wake[0]);
     pthread_cond_destroy(&worker->request);
     pthread_mutex_destroy(&worker->lock);
     free(worker->pending.bytes);
@@ -966,5 +1058,6 @@ int mini_terminal_chat(MiniOptions options, MiniModelPreference *preference)
     for (int i = 0; i < chat.history_count; ++i) {
         free(chat.history[i]);
     }
-    return interrupted ? 128 + interrupted : 0;
+    const int signal = atomic_load_explicit(&interrupted, memory_order_relaxed);
+    return signal ? 128 + signal : 0;
 }

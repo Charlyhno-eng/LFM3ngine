@@ -247,7 +247,7 @@ static bool init_chatml(MiniEngine *engine)
 #ifdef MINI_CPU_FAST_OUTPUT
 static void configure_fast_output(MiniEngine *engine, int threads)
 {
-    if (threads != 4 || !is_lfm3_q4_k_m(engine->model) ||
+    if (threads < 1 || threads > MINI_OUTPUT_MAX_THREADS || !is_lfm3_q4_k_m(engine->model) ||
         llama_vocab_n_tokens(engine->vocab) != MINI_OUTPUT_VOCAB) {
         return;
     }

@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "engine.h"
+#include "engine_module.h"
 #include "model_preference.h"
 #include "options.h"
 #include "terminal_io.h"
@@ -76,6 +76,7 @@ static int run_lines(MiniOptions options, MiniModelPreference *preference)
         }
         if (!strcmp(question, "/unload")) {
             mini_close(engine);
+            mini_unload_engine();
             engine = NULL;
             free(loaded_model);
             loaded_model = NULL;

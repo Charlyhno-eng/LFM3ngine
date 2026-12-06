@@ -8,10 +8,9 @@
 
 enum {
     MINI_OUTPUT_WIDTH = 2048,
-    MINI_OUTPUT_THREADS = 4,
     MINI_OUTPUT_GROUP = QK_K,
     MINI_OUTPUT_GROUPS = MINI_OUTPUT_WIDTH / MINI_OUTPUT_GROUP,
-    MINI_OUTPUT_SHORTLIST = 512,
+    MINI_OUTPUT_SHORTLIST = 2048,
 };
 
 struct mini_output_block {
@@ -68,19 +67,43 @@ static void mini_free_fast_output(struct mini_fast_output * output) {
     }
 }
 
-static void mini_output_quantize_block(const float * input, struct mini_output_block * block) {
+static void mini_output_quantize_block(const block_q6_K * input, struct mini_output_block * block) {
     const __m512i abs_bits = _mm512_set1_epi32(INT32_MAX);
+    const __m256i low_mask = _mm256_set1_epi8(0x0f);
+    const __m256i high_mask = _mm256_set1_epi8(3);
+    const __m512 factor = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(input->d));
     const __m512 zero = _mm512_setzero_ps();
     const __m512 one = _mm512_set1_ps(1.0f);
     const __m512 three = _mm512_set1_ps(3.0f);
     __m512 magnitudes[MINI_OUTPUT_GROUP / 16];
     __mmask16 positive[MINI_OUTPUT_GROUP / 16];
     __m512 total = zero;
-    for (int lane = 0; lane < MINI_OUTPUT_GROUP / 16; ++lane) {
-        const __m512 values = _mm512_loadu_ps(input + 16 * lane);
-        positive[lane] = _mm512_cmp_ps_mask(values, zero, _CMP_GE_OQ);
-        magnitudes[lane] = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(values), abs_bits));
-        total = _mm512_add_ps(total, magnitudes[lane]);
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t * low = input->ql + half * 64;
+        const __m256i high = _mm256_loadu_si256((const __m256i *) (input->qh + half * 32));
+#pragma GCC unroll 4
+        for (int group = 0; group < 4; ++group) {
+            const int lane = half * 8 + group * 2;
+            const __m256i packed = _mm256_loadu_si256((const __m256i *) (low + (group % 2) * 32));
+            const __m256i low_bits = _mm256_and_si256(_mm256_srli_epi16(packed, group >= 2 ? 4 : 0), low_mask);
+            const __m256i high_bits = _mm256_and_si256(_mm256_srli_epi16(high, group * 2), high_mask);
+            const __m256i levels = _mm256_sub_epi8(
+                _mm256_or_si256(low_bits, _mm256_slli_epi16(high_bits, 4)), _mm256_set1_epi8(32));
+            const __m512i scales = _mm512_mask_set1_epi16(
+                _mm512_set1_epi16(input->scales[lane]), 0xffff0000, input->scales[lane + 1]);
+            // The product fits in 12 significant bits, so multiplying it by the
+            // 11-bit half-precision scale gives the same float as scalar Q6_K.
+            const __m512i products = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(levels), scales);
+            const __m512 values0 = _mm512_mul_ps(factor, _mm512_cvtepi32_ps(
+                _mm512_cvtepi16_epi32(_mm512_castsi512_si256(products))));
+            const __m512 values1 = _mm512_mul_ps(factor, _mm512_cvtepi32_ps(
+                _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(products, 1))));
+            positive[lane] = _mm512_cmp_ps_mask(values0, zero, _CMP_GE_OQ);
+            positive[lane + 1] = _mm512_cmp_ps_mask(values1, zero, _CMP_GE_OQ);
+            magnitudes[lane] = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(values0), abs_bits));
+            magnitudes[lane + 1] = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(values1), abs_bits));
+            total = _mm512_add_ps(_mm512_add_ps(total, magnitudes[lane]), magnitudes[lane + 1]);
+        }
     }
 
     // Alternate rounding to {-3, -1, 1, 3} and fitting the least-squares scale.
@@ -119,14 +142,12 @@ static void mini_output_quantize_block(const float * input, struct mini_output_b
 static void mini_output_quantize_rows(struct mini_fast_output * output, int start, int end) {
     const struct ggml_tensor * source = output->source;
     for (int row = start; row < end; ++row) {
-        float unquantized[MINI_OUTPUT_WIDTH];
         const char * data = (const char *) source->data + row * source->nb[1];
-        dequantize_row_q6_K((const block_q6_K *) data, unquantized, MINI_OUTPUT_WIDTH);
+        const block_q6_K * input = (const block_q6_K *) data;
 
         for (int group = 0; group < MINI_OUTPUT_GROUPS; ++group) {
-            const float * input = unquantized + group * MINI_OUTPUT_GROUP;
             struct mini_output_block * block = output->weights + row * MINI_OUTPUT_GROUPS + group;
-            mini_output_quantize_block(input, block);
+            mini_output_quantize_block(input + group, block);
         }
     }
 }
@@ -183,10 +204,10 @@ static inline float mini_output_approximate_dot(
     return _mm_cvtss_f32(_mm_add_ss(halves, _mm_shuffle_ps(halves, halves, 0x55)));
 }
 
-static void mini_output_sift(struct mini_output_candidate * heap, int root) {
+static void mini_output_sift(struct mini_output_candidate * heap, int count, int root) {
     const struct mini_output_candidate entry = heap[root];
-    for (int child = root * 2 + 1; child < MINI_OUTPUT_SHORTLIST; child = root * 2 + 1) {
-        if (child + 1 < MINI_OUTPUT_SHORTLIST && heap[child + 1].score < heap[child].score) {
+    for (int child = root * 2 + 1; child < count; child = root * 2 + 1) {
+        if (child + 1 < count && heap[child + 1].score < heap[child].score) {
             ++child;
         }
         if (entry.score <= heap[child].score) {
@@ -206,7 +227,8 @@ static void mini_output_score_row(const struct ggml_tensor * weights, const bloc
 
 static bool mini_compute_fast_output(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     struct mini_fast_output * output = params->threadpool->fast_output;
-    if (!output || output->full_logits || params->use_ref || params->nth != MINI_OUTPUT_THREADS) {
+    if (!output || output->full_logits || params->use_ref ||
+        params->nth < 1 || params->nth > MINI_OUTPUT_MAX_THREADS) {
         return false;
     }
     const struct ggml_tensor * weights = dst->src[0];
@@ -229,9 +251,11 @@ static bool mini_compute_fast_output(const struct ggml_compute_params * params, 
         return false;
     }
 
-    const int rows = MINI_OUTPUT_VOCAB / MINI_OUTPUT_THREADS;
-    const int start = params->ith * rows;
-    const int end = start + rows;
+    const int start = MINI_OUTPUT_VOCAB * params->ith / params->nth;
+    const int end = MINI_OUTPUT_VOCAB * (params->ith + 1) / params->nth;
+    // Divide the fixed candidate budget along the same boundaries as the vocabulary.
+    const int shortlist = MINI_OUTPUT_SHORTLIST * (params->ith + 1) / params->nth -
+                          MINI_OUTPUT_SHORTLIST * params->ith / params->nth;
     if (!output->source) {
         // All workers must observe the uninitialized state before publishing it.
         ggml_barrier(params->threadpool);
@@ -250,22 +274,22 @@ static bool mini_compute_fast_output(const struct ggml_compute_params * params, 
 
     __m128i correction[MINI_OUTPUT_GROUPS];
     mini_output_prepare_activation(correction, activation);
-    struct mini_output_candidate heap[MINI_OUTPUT_SHORTLIST];
-    for (int i = 0; i < MINI_OUTPUT_SHORTLIST; ++i) {
+    struct mini_output_candidate heap[shortlist];
+    for (int i = 0; i < shortlist; ++i) {
         const int row = start + i;
         heap[i] = (struct mini_output_candidate) {
             mini_output_approximate_dot(output->weights + row * MINI_OUTPUT_GROUPS, activation, correction), row,
         };
     }
-    for (int i = MINI_OUTPUT_SHORTLIST / 2 - 1; i >= 0; --i) {
-        mini_output_sift(heap, i);
+    for (int i = shortlist / 2 - 1; i >= 0; --i) {
+        mini_output_sift(heap, shortlist, i);
     }
-    for (int row = start + MINI_OUTPUT_SHORTLIST; row < end; ++row) {
+    for (int row = start + shortlist; row < end; ++row) {
         const float score = mini_output_approximate_dot(output->weights + row * MINI_OUTPUT_GROUPS,
                                                         activation, correction);
         if (score > heap[0].score) {
             heap[0] = (struct mini_output_candidate) { score, row };
-            mini_output_sift(heap, 0);
+            mini_output_sift(heap, shortlist, 0);
         }
     }
 
@@ -273,7 +297,7 @@ static bool mini_compute_fast_output(const struct ggml_compute_params * params, 
     for (int row = start; row < end; ++row) {
         logits[row] = -INFINITY;
     }
-    for (int i = 0; i < MINI_OUTPUT_SHORTLIST; ++i) {
+    for (int i = 0; i < shortlist; ++i) {
         mini_output_score_row(weights, activation, logits, heap[i].row);
     }
     for (size_t i = 0; i < output->eog_count; ++i) {

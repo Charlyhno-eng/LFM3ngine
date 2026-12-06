@@ -110,13 +110,13 @@ directory with `-B`. The cache stores absolute paths.
 ## Automatic generation acceleration
 
 LFM3ngine automatically uses an approximate vocabulary shortlist
-with a GCC x86-64 build supporting AVX-512BW, AVX-512VL and VNNI, four CPU
+with a GCC x86-64 build supporting AVX-512BW, AVX-512VL and VNNI, one to four CPU
 threads and a compatible LFM3 1.7B Q4_K_M GGUF. The engine creates a
 64.5 MiB vocabulary projection on first use. It calculates original Q6_K
 scores for up to 2,048 shortlisted tokens and any end-of-generation tokens.
 The shortlist can omit tokens and change replies. The engine uses the full vocabulary
 when the acceleration is unavailable.
-[CPU benchmark results](optimization/lfm3-output-blocks-2026-11-29.md)
+[CPU benchmark results](optimization/lfm3-vocabulary-threads-2026-12-05.md)
 
 ## Benchmark
 
