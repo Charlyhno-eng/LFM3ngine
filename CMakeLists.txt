@@ -75,25 +75,43 @@ if(mini_fast_output)
     target_compile_definitions(mini-engine PRIVATE MINI_CPU_FAST_OUTPUT)
 endif()
 
-add_executable(LFM3ngine
+set(mini_chat_target LFM3ngine)
+if(MINI_TERMINAL_UI AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+        AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$"
+        AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    enable_language(ASM)
+    add_executable(LFM3ngine src/app/welcome.c src/app/linux_start.S)
+    target_compile_features(LFM3ngine PRIVATE c_std_11)
+    target_compile_options(LFM3ngine PRIVATE
+        "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Wpedantic;-Os;-ffreestanding;-fPIE;-fno-stack-protector;-fno-unwind-tables;-fno-asynchronous-unwind-tables>")
+    set(mini_welcome_layout "${CMAKE_CURRENT_SOURCE_DIR}/src/app/welcome.ld")
+    target_link_options(LFM3ngine PRIVATE -nostdlib -static-pie
+        "LINKER:--no-dynamic-linker,-T,${mini_welcome_layout}"
+        $<$<CONFIG:Release>:LINKER:--strip-all>)
+    set_property(TARGET LFM3ngine APPEND PROPERTY LINK_DEPENDS "${mini_welcome_layout}")
+    set(mini_chat_target LFM3ngine-chat)
+    add_dependencies(LFM3ngine LFM3ngine-chat)
+endif()
+
+add_executable(${mini_chat_target}
     src/app/main.c
     src/app/engine_loader.c
     src/app/model_preference.c
     src/app/terminal_io.c)
-target_include_directories(LFM3ngine PRIVATE src)
-target_compile_features(LFM3ngine PRIVATE c_std_11)
-target_link_libraries(LFM3ngine PRIVATE ${CMAKE_DL_LIBS})
+target_include_directories(${mini_chat_target} PRIVATE src)
+target_compile_features(${mini_chat_target} PRIVATE c_std_11)
+target_link_libraries(${mini_chat_target} PRIVATE ${CMAKE_DL_LIBS})
 if(MINI_TERMINAL_UI)
     set(CURSES_NEED_WIDE TRUE)
     find_package(Curses REQUIRED)
     find_package(Threads REQUIRED)
-    target_sources(LFM3ngine PRIVATE src/app/terminal_chat.c)
-    target_compile_definitions(LFM3ngine PRIVATE MINI_TERMINAL_UI)
-    target_include_directories(LFM3ngine PRIVATE ${CURSES_INCLUDE_DIRS})
-    target_link_libraries(LFM3ngine PRIVATE ${CURSES_LIBRARIES} Threads::Threads)
+    target_sources(${mini_chat_target} PRIVATE src/app/terminal_chat.c)
+    target_compile_definitions(${mini_chat_target} PRIVATE MINI_TERMINAL_UI)
+    target_include_directories(${mini_chat_target} PRIVATE ${CURSES_INCLUDE_DIRS})
+    target_link_libraries(${mini_chat_target} PRIVATE ${CURSES_LIBRARIES} Threads::Threads)
 endif()
-target_compile_options(LFM3ngine PRIVATE -Wall -Wextra -Wpedantic $<$<CONFIG:Release>:-Os>)
-target_link_options(LFM3ngine PRIVATE $<$<CONFIG:Release>:LINKER:--strip-all>)
+target_compile_options(${mini_chat_target} PRIVATE -Wall -Wextra -Wpedantic $<$<CONFIG:Release>:-Os>)
+target_link_options(${mini_chat_target} PRIVATE $<$<CONFIG:Release>:LINKER:--strip-all>)
 
 add_library(LFM3ngine-engine MODULE src/app/engine_module.c)
 target_link_libraries(LFM3ngine-engine PRIVATE mini-engine)
@@ -101,7 +119,7 @@ target_link_options(LFM3ngine-engine PRIVATE
     LINKER:--exclude-libs,ALL
     $<$<CONFIG:Release>:LINKER:--strip-all>)
 set_target_properties(LFM3ngine-engine PROPERTIES PREFIX "")
-add_dependencies(LFM3ngine LFM3ngine-engine)
+add_dependencies(${mini_chat_target} LFM3ngine-engine)
 
 add_executable(LFM3ngine-bench EXCLUDE_FROM_ALL
     src/app/benchmark.c

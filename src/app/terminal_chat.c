@@ -29,6 +29,7 @@ enum {
     HEADER_ROWS = 3,
     FOOTER_ROWS = 2,
     STREAM_REFRESH_MS = 125,
+    INPUT_BATCH = 64,
 };
 
 typedef enum {
@@ -362,11 +363,13 @@ static bool receive(Chat *chat)
     if (finished == UNLOAD_MODEL) {
         pthread_join(worker->thread, NULL);
         worker->started = false;
-        mini_unload_engine();
+        free(worker->pending.bytes);
+        worker->pending = (Text){0};
         free(chat->model);
         chat->model = NULL;
         chat->ready = false;
         clear_transcript(chat);
+        mini_unload_engine();
         chat->notice = "Model unloaded.";
     }
     if (!result.error) {
@@ -1005,9 +1008,17 @@ int mini_terminal_chat(MiniOptions options, MiniModelPreference *preference)
             redraw = false;
         }
         wint_t key;
-        const int kind = get_wch(&key);
+        int kind = get_wch(&key);
         if (kind != ERR) {
-            read_key(&chat, kind, key);
+            // Pasted text can be inserted before repainting. Keep control keys
+            // as redraw boundaries and service worker events between batches.
+            for (int count = 1; ; ++count) {
+                read_key(&chat, kind, key);
+                if (kind != OK || !iswprint(key) || count == INPUT_BATCH ||
+                        (kind = get_wch(&key)) == ERR) {
+                    break;
+                }
+            }
             redraw = true;
             continue;
         }

@@ -2,6 +2,7 @@
 
 | Location | Responsibility |
 | --- | --- |
+| `src/app/welcome.c`, `src/app/linux_start.S`, `src/app/welcome.ld` | Start a standalone Linux welcome screen and pass control to the chat when the terminal has input. |
 | `src/app/main.c` | Start the terminal chat or handle line-oriented input and output. |
 | `src/app/engine_loader.c`, `src/app/engine_module.*` | Connect the chat to the inference engine when it first opens a model. |
 | `src/app/model_preference.*` | Read and save the local GGUF path selected with `/model`. |
@@ -12,7 +13,12 @@
 | `src/backend/` | Implement chat sampling and optimized CPU kernels in C. |
 | `cmake/Lfm3Backend.cmake` | Restrict the model loader to LFM3 and patch the bundled CPU and tokenizer sources at configure time. |
 
-The terminal chat loads the adjacent engine module when it opens a model.
+On supported Linux builds, the welcome executable uses kernel calls and
+blocks waiting for terminal input or a signal. It restores the terminal
+settings and uses `execve` to run the adjacent chat executable in the same
+process. The first key stays in the terminal input queue. Redirected streams
+and other terminal types go directly to the chat executable. The terminal
+chat loads the adjacent engine module when it opens a model.
 The module and benchmark use the same C11 `mini-engine` target. Clients can use
 that target or load the module through the [native C API](native-api.md).
 The application sources are C11. Building the bundled llama.cpp dependency

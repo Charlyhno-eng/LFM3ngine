@@ -60,8 +60,15 @@ MINI_MODEL="/path/to/model.gguf" ./build/LFM3ngine
 
 The chat accepts LiquidAI LFM3 text GGUFs with a compatible chat template.
 
-When moving the build, keep `LFM3ngine` and `LFM3ngine-engine.so`
-in the same directory. The `LFM3ngine` target builds both files.
+On x86-64 and AArch64 Linux with GCC or Clang, the interactive build uses
+a small standalone welcome screen on Xterm-compatible terminals and the
+Linux console. The first key opens the full editor and goes through its
+normal input handling. The engine is loaded when you submit a question or
+select a GGUF. After `/unload`, the editor keeps the input history available.
+
+When moving the build, keep `LFM3ngine`, `LFM3ngine-engine.so`, and
+`LFM3ngine-chat` (when present) in the same directory. The `LFM3ngine`
+target builds all the files it needs.
 
 ## Pipes and redirected input
 
