@@ -56,7 +56,7 @@ static bool starts_with(const char *text, const char *prefix)
     return true;
 }
 
-typedef enum { OPEN_CHAT, INLINE_WELCOME, ALTERNATE_SCREEN } WelcomeMode;
+typedef enum { OPEN_CHAT, CONSOLE_WELCOME, ALTERNATE_SCREEN } WelcomeMode;
 
 static WelcomeMode welcome_mode(char **env)
 {
@@ -70,7 +70,7 @@ static WelcomeMode welcome_mode(char **env)
                 return ALTERNATE_SCREEN;
             }
             if (starts_with(term, "linux")) {
-                return INLINE_WELCOME;
+                return CONSOLE_WELCOME;
             }
             break;
         }
@@ -78,43 +78,68 @@ static WelcomeMode welcome_mode(char **env)
     return OPEN_CHAT;
 }
 
-static bool paint_welcome(WelcomeMode mode, unsigned rows, unsigned columns)
+static char *append_clipped(char *end, const char *line, unsigned width)
 {
-    char screen[192];
-    char *end = screen;
-    static const char lines[][40] = {
-        "\033[H\033[2J", "LFM3ngine", "Ask a question",
-        "/model <path> opens a GGUF file.", "/help  /model  /status  Ctrl+C Exit", "> ",
-    };
-    const bool small = columns < 4 || (mode == ALTERNATE_SCREEN && rows < 6);
-    for (size_t i = mode == ALTERNATE_SCREEN ? 0 : 1;
-            i < sizeof(lines) / sizeof(lines[0]); ++i) {
-        const char *line = small && i == 1 ? "Resize the terminal" : lines[i];
-        unsigned width = i == 0 ? 8 : columns - 1;
-        while (*line && width) {
-            *end++ = *line++;
-            --width;
-        }
-        if (i && (small || i == 5)) {
-            break;
-        }
-        if (i) {
-            *end++ = '\r';
-            *end++ = '\n';
-        }
+    while (*line && width) {
+        *end++ = *line++;
+        --width;
     }
+    return end;
+}
+
+static char *append_row_position(char *end, unsigned row)
+{
+    unsigned place = 1;
+    while (row / place >= 10) {
+        place *= 10;
+    }
+    *end++ = '\033';
+    *end++ = '[';
+    do {
+        *end++ = '0' + row / place;
+        row %= place;
+        place /= 10;
+    } while (place);
+    // The omitted column defaults to the first column.
+    *end++ = 'H';
+    return end;
+}
+
+static bool paint_welcome(unsigned rows, unsigned columns)
+{
+    static const char clear[] = "\033[H\033[2J";
+    char screen[192];
+    char *end = append_clipped(screen, clear, sizeof(clear) - 1);
+    const unsigned width = columns - 1;
+    if (rows < 6 || columns < 4) {
+        end = append_clipped(end, "Resize the terminal", width);
+        return write_all(1, screen, (size_t)(end - screen));
+    }
+
+    static const char lines[][sizeof("/model <path> opens a GGUF file.")] = {
+        "LFM3ngine", "Ask a question", "/model <path> opens a GGUF file.",
+    };
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        end = append_clipped(end, lines[i], width);
+        *end++ = '\r';
+        *end++ = '\n';
+    }
+    end = append_row_position(end, rows - 1);
+    end = append_clipped(end, "/help  /model  /status  Ctrl+C Exit", width);
+    end = append_row_position(end, rows);
+    end = append_clipped(end, "> ", width);
     return write_all(1, screen, (size_t)(end - screen));
 }
 
 enum { START_CHAT = -1 };
 #define SIGNAL_BIT(signum) (UINT64_C(1) << ((signum) - 1))
 
-static int wait_for_input(int signals, WelcomeMode mode, struct winsize size)
+static int wait_for_input(int signals, struct winsize size)
 {
     struct pollfd fds[] = {{.fd = 0, .events = POLLIN}, {.fd = signals, .events = POLLIN}};
     bool redraw = true;
     for (;;) {
-        if (redraw && !paint_welcome(mode, size.ws_row ? size.ws_row : 24,
+        if (redraw && !paint_welcome(size.ws_row ? size.ws_row : 24,
                                      size.ws_col ? size.ws_col : 80)) {
             return START_CHAT;
         }
@@ -136,8 +161,7 @@ static int wait_for_input(int signals, WelcomeMode mode, struct winsize size)
                 if (fds[0].revents & POLLIN) {
                     return START_CHAT;
                 }
-                redraw = mode == ALTERNATE_SCREEN &&
-                         call(__NR_ioctl, 1, TIOCGWINSZ, (long)&size, 0) == 0;
+                redraw = call(__NR_ioctl, 1, TIOCGWINSZ, (long)&size, 0) == 0;
                 continue;
             }
             return 128 + (int)event.ssi_signo;
@@ -183,7 +207,7 @@ static int await_key(WelcomeMode mode)
             }
 
             if (mode != ALTERNATE_SCREEN || write_all(1, enter, sizeof(enter) - 1)) {
-                status = wait_for_input(signals, mode, size);
+                status = wait_for_input(signals, size);
             }
             // Preserve input queued for the chat by restoring without a flush.
             call(__NR_ioctl, 0, TCSETS, (long)&original, 0);
