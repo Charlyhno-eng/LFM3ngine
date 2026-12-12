@@ -146,3 +146,15 @@ Pass `--prompt` multiple times to reuse the context across turns. To compare
 builds, save the baseline executable and run both binaries with identical
 arguments, alternating which one runs first. Compare the median decode rates
 and use `cmp` on the captured standard output to check for identical replies.
+
+## CPU decode with mixed precision
+
+The standard launch uses mixed precision automatically for LFM3 1.7B
+Q4_K_M with four workers on native AVX-512BW/VL/VNNI and GFNI builds.
+The first prompt calibrates a three-bit copy of selected matrices in RAM.
+Each compressed row also stores a correction for its average rounding error.
+The GGUF stays unchanged. Allow about 517 MiB extra and a longer wait for
+the first token after loading or starting a new conversation. Later turns
+reuse the copy. Responses can differ from the original weights. Other
+worker counts and unsupported builds keep the original projections.
+[Measurements and quality checks](optimization/lfm3-correction-2026-12-12.md)

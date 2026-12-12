@@ -398,6 +398,9 @@ void mini_reset(MiniEngine *engine)
     discard_compute_scratch(engine->context);
 #endif
     llama_memory_clear(llama_get_memory(engine->context), true);
+#ifdef MINI_CPU_FAST_OUTPUT
+    mini_reset_decode_cache(engine->pool);
+#endif
     engine->position = 0;
     engine->pending_answer_count = 0;
 }
