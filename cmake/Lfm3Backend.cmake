@@ -878,7 +878,7 @@ function(mini_tune_x86_tiled_offsets target)
             const __m512i pairs = _mm512_mask_blend_epi16(0xaaaaaaaa, lo, _mm512_slli_epi32(hi, 16));
             for (int t = 0; t < NUM_ROWS; t++) {
                 const int32_t *mins = &src0.mins[(i0 + t) * nb_stride + nb_off + s];
-                const __m512i offsets = _mm512_set1_epi32(mins[0] | (mins[1] << 16));
+                const __m512i offsets = _mm512_set1_epi32(mins[0]);
                 s2_acc[t] = _mm512_dpwssd_epi32(s2_acc[t], pairs, offsets);
             }
         }
@@ -886,6 +886,36 @@ function(mini_tune_x86_tiled_offsets target)
 #endif
 ]=])
     string(REPLACE "${offset_loop}" "${paired_offsets}${offset_loop}" tiled_code "${tiled_code}")
+
+    # The VNNI kernel consumes the original signed activations. It does
+    # not need the per-row correction computed for the AVX2 kernel.
+    set(repack [=[#if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
+    GGML_UNUSED(corr);
+#if defined(__AVX512BW__)
+    // Pack the Q4_K/Q5_K minima once for all 16-token bands. The
+    // paired offset loop above reads only the even entries.
+    if (SUBBLK == 32 && BIAS == 0) {
+        for (int r = 0; r < n_rows * num_k; ++r) {
+            int32_t *mins = tile->mins + r * 8;
+            const __m256i m = _mm256_loadu_si256((const __m256i *)mins);
+            _mm256_storeu_si256((__m256i *)mins, _mm256_or_si256(m, _mm256_srli_epi64(m, 16)));
+        }
+    }
+#else
+    GGML_UNUSED(tile); GGML_UNUSED(n_rows); GGML_UNUSED(num_k); GGML_UNUSED(BIAS);
+#endif
+#elif defined(__AVX2__)
+    if (!corr) {]=])
+    mini_replace_pinned_source(tiled_code "#if defined(__AVX2__)\n    if (!corr) {" "${repack}")
+
+    # Start each integer dot product at the negative bias, shared by
+    # all eight rows, to avoid subtracting the bias from every result.
+    mini_replace_pinned_source(tiled_code "_mm512_set1_epi32(BIAS)" "_mm512_set1_epi32(-BIAS)")
+    mini_replace_pinned_source(tiled_code "acc16[t] = _mm512_setzero_si512();" "acc16[t] = bias32;")
+    mini_replace_pinned_source(tiled_code [=[            __m512i rawi = acc16[t];
+            if constexpr (BIAS != 0) {
+                rawi = _mm512_sub_epi32(rawi, bias32);
+            }]=] "            const __m512i rawi = acc16[t];")
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-tiled-kernel-lfm3.cpp")
     file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${tiled_code}" @ONLY)

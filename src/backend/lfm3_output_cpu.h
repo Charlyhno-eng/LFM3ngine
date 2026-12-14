@@ -6,6 +6,36 @@
 #define MINI_FAST_OUTPUT_KERNEL 1
 #include "ggml-quants.h"
 
+static inline void mini_expand_q6(const block_q6_K *input, __m512 *values) {
+    const __m256i low_mask = _mm256_set1_epi8(0x0f);
+    const __m256i high_mask = _mm256_set1_epi8(3);
+    const __m512 factor = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(input->d));
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t * low = input->ql + half * 64;
+        const __m256i high = _mm256_loadu_si256((const __m256i *) (input->qh + half * 32));
+#pragma GCC unroll 4
+        for (int group = 0; group < 4; ++group) {
+            const int lane = half * 8 + group * 2;
+            const __m256i packed = _mm256_loadu_si256((const __m256i *) (low + (group % 2) * 32));
+            const __m256i low_bits = _mm256_and_si256(_mm256_srli_epi16(packed, group >= 2 ? 4 : 0), low_mask);
+            const __m256i high_bits = _mm256_and_si256(_mm256_srli_epi16(high, group * 2), high_mask);
+            const __m256i levels = _mm256_sub_epi8(
+                _mm256_or_si256(low_bits, _mm256_slli_epi16(high_bits, 4)), _mm256_set1_epi8(32));
+            const __m512i scales = _mm512_mask_set1_epi16(
+                _mm512_set1_epi16(input->scales[lane]), 0xffff0000, input->scales[lane + 1]);
+            // The product fits in 12 significant bits, so multiplying it by the
+            // 11-bit half-precision scale gives the same float as scalar Q6_K.
+            const __m512i products = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(levels), scales);
+            const __m512 values0 = _mm512_mul_ps(factor, _mm512_cvtepi32_ps(
+                _mm512_cvtepi16_epi32(_mm512_castsi512_si256(products))));
+            const __m512 values1 = _mm512_mul_ps(factor, _mm512_cvtepi32_ps(
+                _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(products, 1))));
+            values[lane] = values0;
+            values[lane + 1] = values1;
+        }
+    }
+}
+
 #if defined(__GFNI__)
 #define MINI_Q3_DECODE 1
 #include "lfm3_q3_decode.h"
@@ -101,41 +131,18 @@ static void mini_free_fast_output(struct mini_fast_output * output) {
 
 static void mini_output_quantize_block(const block_q6_K * input, struct mini_output_block * block) {
     const __m512i abs_bits = _mm512_set1_epi32(INT32_MAX);
-    const __m256i low_mask = _mm256_set1_epi8(0x0f);
-    const __m256i high_mask = _mm256_set1_epi8(3);
-    const __m512 factor = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(input->d));
     const __m512 zero = _mm512_setzero_ps();
     const __m512 one = _mm512_set1_ps(1.0f);
     const __m512 three = _mm512_set1_ps(3.0f);
     __m512 magnitudes[MINI_OUTPUT_GROUP / 16];
     __mmask16 positive[MINI_OUTPUT_GROUP / 16];
     __m512 total = zero;
-    for (int half = 0; half < 2; ++half) {
-        const uint8_t * low = input->ql + half * 64;
-        const __m256i high = _mm256_loadu_si256((const __m256i *) (input->qh + half * 32));
-#pragma GCC unroll 4
-        for (int group = 0; group < 4; ++group) {
-            const int lane = half * 8 + group * 2;
-            const __m256i packed = _mm256_loadu_si256((const __m256i *) (low + (group % 2) * 32));
-            const __m256i low_bits = _mm256_and_si256(_mm256_srli_epi16(packed, group >= 2 ? 4 : 0), low_mask);
-            const __m256i high_bits = _mm256_and_si256(_mm256_srli_epi16(high, group * 2), high_mask);
-            const __m256i levels = _mm256_sub_epi8(
-                _mm256_or_si256(low_bits, _mm256_slli_epi16(high_bits, 4)), _mm256_set1_epi8(32));
-            const __m512i scales = _mm512_mask_set1_epi16(
-                _mm512_set1_epi16(input->scales[lane]), 0xffff0000, input->scales[lane + 1]);
-            // The product fits in 12 significant bits, so multiplying it by the
-            // 11-bit half-precision scale gives the same float as scalar Q6_K.
-            const __m512i products = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(levels), scales);
-            const __m512 values0 = _mm512_mul_ps(factor, _mm512_cvtepi32_ps(
-                _mm512_cvtepi16_epi32(_mm512_castsi512_si256(products))));
-            const __m512 values1 = _mm512_mul_ps(factor, _mm512_cvtepi32_ps(
-                _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(products, 1))));
-            positive[lane] = _mm512_cmp_ps_mask(values0, zero, _CMP_GE_OQ);
-            positive[lane + 1] = _mm512_cmp_ps_mask(values1, zero, _CMP_GE_OQ);
-            magnitudes[lane] = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(values0), abs_bits));
-            magnitudes[lane + 1] = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(values1), abs_bits));
-            total = _mm512_add_ps(_mm512_add_ps(total, magnitudes[lane]), magnitudes[lane + 1]);
-        }
+    __m512 values[QK_K / 16];
+    mini_expand_q6(input, values);
+    for (int lane = 0; lane < MINI_OUTPUT_GROUP / 16; ++lane) {
+        positive[lane] = _mm512_cmp_ps_mask(values[lane], zero, _CMP_GE_OQ);
+        magnitudes[lane] = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(values[lane]), abs_bits));
+        total = _mm512_add_ps(total, magnitudes[lane]);
     }
 
     // Alternate rounding to {-3, -1, 1, 3} and fitting the least-squares scale.

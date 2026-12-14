@@ -54,7 +54,7 @@ static const char system_message[] =
     "French questions get French answers, Spanish questions get Spanish answers, and so on. "
     "Follow explicit requests for a different language. "
     "Give complete, accurate answers. "
-    "Develop the explanation when the question calls for it. Follow the requested length. "
+    "Develop complex answers in Markdown. Keep simple answers brief. Follow the requested length. "
     "Read typos in context. Acknowledge receipt briefly when asked.<|im_end|>\n";
 
 struct MiniEngine {

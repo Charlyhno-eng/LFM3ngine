@@ -40,6 +40,8 @@ If a model fails to load, use `/model` with another file. The queued question
 is sent after the next successful load. Model switching is available when
 the current operation finishes.
 
+The chat asks the model to answer simple questions briefly and develop complex
+answers in Markdown. You can request a specific length in your question.
 The transcript shows responses as they stream, with their Markdown syntax
 visible. A horizontal rule separates the scrolling transcript from the fixed
 header. The header reports the active file, resident memory, process CPU
@@ -158,3 +160,28 @@ the first token after loading or starting a new conversation. Later turns
 reuse the copy. Responses can differ from the original weights. Other
 worker counts and unsupported builds keep the original projections.
 [Measurements and quality checks](optimization/lfm3-correction-2026-12-12.md)
+
+### Optional disk cache for a shared first batch
+
+On Linux, if several sessions start with the same long document or the
+same opening question, the four-worker Q3 path can reuse its calibration.
+This saves time before the first token. It uses about 518 MiB on disk
+and requires `libcrypto.so.3` at runtime. To opt in, use a dedicated
+private directory on a trusted local filesystem.
+
+```sh
+mkdir -p -m 700 "$HOME/.cache/lfm3ngine-q3"
+MINI_Q3_CACHE="$HOME/.cache/lfm3ngine-q3" ./build/LFM3ngine
+```
+
+The first use builds and saves the cache. Treat its contents as private
+because the fitted weights and corrections depend on the prompt. The
+files remain after `/new` and `/unload`. Keep a separate directory for
+each calibration. To stop using the cache, omit the variable. Remove
+the dedicated directory when you no longer need the data.
+
+The directory must be an absolute path owned by the current user with
+no access for group or others. Files are created once. An unavailable
+cache, changed input statistics, different weights or damaged data
+trigger normal computation for the affected rows. To refresh existing
+files, start with an empty directory. [Measurements](optimization/lfm3-five-2026-12-14.md)
