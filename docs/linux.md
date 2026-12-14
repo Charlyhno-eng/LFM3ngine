@@ -45,7 +45,9 @@ answers in Markdown. You can request a specific length in your question.
 The transcript shows responses as they stream, with their Markdown syntax
 visible. A horizontal rule separates the scrolling transcript from the fixed
 header. The header reports the active file, resident memory, process CPU
-usage, decode throughput and time to first token.
+usage, decode throughput, time to first token and context occupancy. `Ctx`
+shows the number of tokens in use out of the available capacity and updates
+as the reply streams.
 The throughput averages the token intervals from the first generated token to
 the latest one, including at the end of the response.
 On a multicore machine, 100% CPU corresponds to one fully occupied core.

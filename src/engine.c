@@ -79,6 +79,7 @@ struct MiniEngine {
     int pending_answer_count;
     int capacity;
     int position;
+    int generation_used_tokens;
     int max_tokens;
     int threads;
     bool q8_cache;
@@ -384,7 +385,8 @@ MiniEngineStatus mini_status(const MiniEngine *engine)
         return (MiniEngineStatus){0};
     }
     return (MiniEngineStatus){
-        .used_tokens = engine->position + engine->pending_answer_count,
+        .used_tokens = engine->generation_used_tokens ? engine->generation_used_tokens
+                                                     : engine->position + engine->pending_answer_count,
         .context = engine->capacity,
         .threads = engine->threads,
         .q8_cache = engine->q8_cache,
@@ -403,6 +405,7 @@ void mini_reset(MiniEngine *engine)
 #endif
     engine->position = 0;
     engine->pending_answer_count = 0;
+    engine->generation_used_tokens = 0;
 }
 
 static bool decode(MiniEngine *engine, llama_token *tokens, int count,
@@ -738,6 +741,8 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
             break;
         }
         input = token;
+        // The sampled token already occupies a slot in the logical sequence.
+        engine->generation_used_tokens = position + 1;
 
         const double sampled = now();
         if (++result.stats.tokens == 1) {
@@ -782,6 +787,7 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
         goto decoding_failed;
     }
     engine->pending_answer_count = answer_count;
+    engine->generation_used_tokens = 0;
     return result;
 
 decoding_failed:

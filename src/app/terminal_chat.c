@@ -64,6 +64,11 @@ typedef struct {
 } Worker;
 
 typedef struct {
+    Worker *worker;
+    MiniEngine *engine;
+} StreamContext;
+
+typedef struct {
     char *question;
     Text reply;
     bool context_reset;
@@ -186,13 +191,16 @@ static bool append(Text *text, const char *bytes, size_t length)
 
 static void stream(const char *bytes, size_t length, MiniStats stats, void *opaque)
 {
-    Worker *worker = opaque;
+    const StreamContext *stream_context = opaque;
+    Worker *worker = stream_context->worker;
+    const MiniEngineStatus status = mini_status(stream_context->engine);
     pthread_mutex_lock(&worker->lock);
     if (!append(&worker->pending, bytes, length)) {
         worker->result.error = "Insufficient memory to display the response.";
         atomic_store_explicit(&worker->cancel, true, memory_order_relaxed);
     }
     worker->result.stats = stats;
+    worker->status = status;
     pthread_mutex_unlock(&worker->lock);
     if (stats.tokens == 1) {
         wake_display(worker->wake_fd);
@@ -223,7 +231,8 @@ static void *run_worker(void *opaque)
                 result.error = NULL;
             }
         } else if (job == GENERATE) {
-            result = mini_generate(engine, input, &worker->cancel, stream, worker);
+            StreamContext stream_context = {.worker = worker, .engine = engine};
+            result = mini_generate(engine, input, &worker->cancel, stream, &stream_context);
         } else if (job == RESET_CHAT) {
             mini_reset(engine);
         } else if (job == UNLOAD_MODEL) {
@@ -365,6 +374,9 @@ static bool receive(Chat *chat)
     const bool changed = result.stats.tokens != chat->stats.tokens;
     chat->stats = result.stats;
     if (!done) {
+        if (chat->job == GENERATE) {
+            chat->status = status;
+        }
         return changed || received_text;
     }
 
@@ -923,9 +935,13 @@ static void render_chat(Chat *chat)
 
     char metrics[160];
     if (chat->stats.tokens) {
-        snprintf(metrics, sizeof(metrics), "%.2f tok/s | TTFT %.2f s | RAM %.1f MiB | CPU %.0f%% | %d tokens",
-                 chat->stats.tokens_per_second, chat->stats.first_seconds, chat->resources.rss_mib,
+        snprintf(metrics, sizeof(metrics), "%.2f tok/s | TTFT %.2f s | Ctx %d/%d | RAM %.1f MiB | CPU %.0f%% | %d tokens",
+                 chat->stats.tokens_per_second, chat->stats.first_seconds,
+                 chat->status.used_tokens, chat->status.context, chat->resources.rss_mib,
                  chat->cpu_percent, chat->stats.tokens);
+    } else if (chat->ready && chat->status.context > 0) {
+        snprintf(metrics, sizeof(metrics), "Ctx %d/%d | RAM %.1f MiB | CPU %.0f%%",
+                 chat->status.used_tokens, chat->status.context, chat->resources.rss_mib, chat->cpu_percent);
     } else {
         snprintf(metrics, sizeof(metrics), "RAM %.1f MiB | CPU %.0f%%", chat->resources.rss_mib, chat->cpu_percent);
     }
