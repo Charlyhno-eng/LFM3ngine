@@ -1,16 +1,32 @@
+# Read the pinned source and regenerate it when the input changes.
+function(mini_read_source target source variable)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    get_target_property(sources ${target} SOURCES)
+    if(NOT source IN_LIST sources)
+        message(FATAL_ERROR "${source} is missing from the pinned ${target} source list.")
+    endif()
+    set(path "${source_dir}/${source}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(READ "${path}" code)
+    set(${variable} "${code}" PARENT_SCOPE)
+endfunction()
+
+# Keep the other sources in order and append the replacement to the list.
+function(mini_write_source target source generated_source code)
+    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${code}" @ONLY)
+    get_target_property(sources ${target} SOURCES)
+    list(REMOVE_ITEM sources "${source}")
+    set_property(TARGET ${target} PROPERTY SOURCES "${sources};${generated_source}")
+endfunction()
+
 # The pinned llama.cpp release builds every model implementation by default.
 # Keep its shared loader and kernels and narrow its architecture dispatch.
 function(mini_restrict_llama_to_lfm3 target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
-    set(model_source "${source_dir}/llama-model.cpp")
-
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${model_source}")
-    file(READ "${model_source}" model_code)
+    mini_read_source(${target} llama-model.cpp model_code)
     set(factory_signature "static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {")
     string(FIND "${model_code}" "${factory_signature}" factory_start)
     string(FIND "${model_code}" "\nllama_model * llama_model_create(llm_arch arch," factory_end)
-    if(NOT "llama-model.cpp" IN_LIST sources OR factory_start EQUAL -1 OR factory_end LESS_EQUAL factory_start)
+    if(factory_start EQUAL -1 OR factory_end LESS_EQUAL factory_start)
         message(FATAL_ERROR "Review the LFM model factory when updating llama.cpp.")
     endif()
 
@@ -63,21 +79,14 @@ function(mini_restrict_llama_to_lfm3 target)
 ]=])
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-model-lfm3.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}"
-        CONTENT "${before_memory}${memory_signature}\n${memory}${after_memory}" @ONLY)
+    mini_write_source(${target} "llama-model.cpp" "${generated_source}" "${before_memory}${memory_signature}\n${memory}${after_memory}")
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
-    list(REMOVE_ITEM sources "llama-model.cpp")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
 function(mini_compact_llama_bpe target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(vocab_source "llama-vocab.cpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${vocab_source}")
-    file(READ "${source_dir}/${vocab_source}" vocab_code)
+    mini_read_source(${target} "${vocab_source}" vocab_code)
 
     set(ranks_start "    struct pair_hash {")
     set(ranks_end "    std::unordered_map<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks;\n")
@@ -94,7 +103,7 @@ function(mini_compact_llama_bpe target)
     string(FIND "${vocab_code}" "${find_rank}" lookup)
     string(FIND "${vocab_code}" "${serialize_start}" serial_start)
     string(FIND "${vocab_code}" "${serialize_end}" serial_end)
-    if(NOT vocab_source IN_LIST sources OR start EQUAL -1 OR end LESS_EQUAL start
+    if(start EQUAL -1 OR end LESS_EQUAL start
             OR lookup EQUAL -1 OR serial_start EQUAL -1 OR serial_end LESS_EQUAL serial_start)
         message(FATAL_ERROR "Review BPE merge storage when updating llama.cpp.")
     endif()
@@ -126,24 +135,15 @@ function(mini_compact_llama_bpe target)
     string(REPLACE "${find_rank}" "    return pimpl->bpe_ranks.rank(token_left, token_right);" vocab_code "${vocab_code}")
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-vocab-mini.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "#include \"lfm3_bpe_merges.h\"\n${vocab_code}" @ONLY)
+    mini_write_source(${target} "${vocab_source}" "${generated_source}" "#include \"lfm3_bpe_merges.h\"\n${vocab_code}")
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
-    list(REMOVE_ITEM sources "${vocab_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
 function(mini_static_llama_metadata target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(arch_source "llama-arch.cpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${arch_source}")
-    file(READ "${source_dir}/${arch_source}" code)
-    if(NOT arch_source IN_LIST sources)
-        message(FATAL_ERROR "Review the GGUF metadata tables when updating llama.cpp.")
-    endif()
+    mini_read_source(${target} "${arch_source}" code)
 
     mini_replace_pinned_source(code "static const std::map<llm_kv, const char *> LLM_KV_NAMES"
         "static constexpr mini_metadata_table<llm_kv, const char *, LLM_KV_DENSE_3_FEAT_OUT> LLM_KV_NAMES")
@@ -155,13 +155,10 @@ function(mini_static_llama_metadata target)
         "!LLM_TENSOR_NAMES.contains(tensor)")
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-arch-mini.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "#include \"lfm3_metadata_table.h\"\n${code}" @ONLY)
+    mini_write_source(${target} "${arch_source}" "${generated_source}" "#include \"lfm3_metadata_table.h\"\n${code}")
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
-    list(REMOVE_ITEM sources "${arch_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
 function(mini_size_optimize_model_loader target)
@@ -177,17 +174,14 @@ function(mini_size_optimize_model_loader target)
 endfunction()
 
 function(mini_use_builtin_cpu_device target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(source "llama.cpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${source}")
-    file(READ "${source_dir}/${source}" code)
+    mini_read_source(${target} "${source}" code)
 
     set(probe_start "bool llama_supports_gpu_offload(void) {")
     set(probe_end "const char * llama_version(void) {")
     string(FIND "${code}" "${probe_start}" start)
     string(FIND "${code}" "${probe_end}" end)
-    if(NOT "${source}" IN_LIST sources OR start EQUAL -1 OR end LESS_EQUAL start)
+    if(start EQUAL -1 OR end LESS_EQUAL start)
         message(FATAL_ERROR "Review llama.cpp backend discovery when updating llama.cpp.")
     endif()
     string(SUBSTRING "${code}" 0 ${start} before)
@@ -222,21 +216,15 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 
 ]=])
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-cpu-only.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${before}${selection}${after}" @ONLY)
+    mini_write_source(${target} "${source}" "${generated_source}" "${before}${selection}${after}")
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
-    list(REMOVE_ITEM sources "${source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
 function(mini_expose_llama_scheduler target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(context_source "llama-context.cpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${context_source}")
-    file(READ "${source_dir}/${context_source}" context_code)
-    if(NOT context_source IN_LIST sources OR NOT context_code MATCHES "llama_context::get_sched")
+    mini_read_source(${target} "${context_source}" context_code)
+    if(NOT context_code MATCHES "llama_context::get_sched")
         message(FATAL_ERROR "Review the context scheduler accessor when updating llama.cpp.")
     endif()
     set(accessor [=[
@@ -247,23 +235,14 @@ ggml_backend_sched_t mini_llama_get_scheduler(struct llama_context * ctx) {
 }
 ]=])
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/llama-context-mini.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${context_code}\n${accessor}" @ONLY)
+    mini_write_source(${target} "${context_source}" "${generated_source}" "${context_code}\n${accessor}")
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
-    list(REMOVE_ITEM sources "${context_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
 function(mini_configure_cpu_buffers target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(backend_source "ggml-backend.cpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${backend_source}")
-    file(READ "${source_dir}/${backend_source}" backend_code)
-    if(NOT backend_source IN_LIST sources)
-        message(FATAL_ERROR "Review the GGML backend sources when updating llama.cpp.")
-    endif()
+    mini_read_source(${target} "${backend_source}" backend_code)
 
     mini_replace_pinned_source(backend_code
         "if (!ggml_backend_buffer_is_meta(buffer) && buffer->size == 0)" "if (buffer->size == 0)")
@@ -279,10 +258,7 @@ function(mini_configure_cpu_buffers target)
         mini_allocate_cpu_buffers_on_demand(backend_code)
     endif()
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-backend-mini.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${backend_code}" @ONLY)
-    list(REMOVE_ITEM sources "${backend_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+    mini_write_source(${target} "${backend_source}" "${generated_source}" "${backend_code}")
 endfunction()
 
 function(mini_allocate_cpu_buffers_on_demand variable)
@@ -333,23 +309,16 @@ void mini_discard_cpu_sched_buffers(ggml_backend_sched_t sched) {
 endfunction()
 
 function(mini_tune_cpu_graph_buffers target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(alloc_source "ggml-alloc.c")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${alloc_source}")
-    file(READ "${source_dir}/${alloc_source}" alloc_code)
+    mini_read_source(${target} "${alloc_source}" alloc_code)
     set(inplace_check "        if (ggml_op_can_inplace(node->op)) {")
-    string(FIND "${alloc_code}" "${inplace_check}" inplace_pos)
-    if(NOT alloc_source IN_LIST sources OR inplace_pos EQUAL -1)
-        message(FATAL_ERROR "Review CPU graph buffer reuse when updating llama.cpp.")
-    endif()
     set(inplace_swiglu [=[        // The CPU split SwiGLU reads both values before writing each result.
         // The allocator's existing lifetime and layout checks still apply.
         const bool inplace_swiglu = node->op == GGML_OP_GLU && node->type == GGML_TYPE_F32 &&
                 node->src[1] && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
                 galloc->bufts[buffer_id] == ggml_backend_cpu_buffer_type();
         if (inplace_swiglu || ggml_op_can_inplace(node->op)) {]=])
-    string(REPLACE "${inplace_check}" "${inplace_swiglu}" alloc_code "${alloc_code}")
+    mini_replace_pinned_source(alloc_code "${inplace_check}" "${inplace_swiglu}")
     set(discard_scratch [=[
 GGML_API void mini_discard_cpu_compute_buffer(ggml_backend_buffer_t buffer);
 void mini_discard_cpu_graph_buffers(ggml_gallocr_t allocator);
@@ -368,24 +337,14 @@ void mini_discard_cpu_graph_buffers(ggml_gallocr_t allocator) {
 }
 ]=])
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-alloc-mini.c")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${alloc_code}\n${discard_scratch}" @ONLY)
-    list(REMOVE_ITEM sources "${alloc_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
+    mini_write_source(${target} "${alloc_source}" "${generated_source}" "${alloc_code}\n${discard_scratch}")
 endfunction()
 
 function(mini_configure_cpu_dispatch target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(dispatch_source "ggml-cpu/ggml-cpu.c")
     set(device_source "ggml-cpu/ggml-cpu.cpp")
-    if(NOT dispatch_source IN_LIST sources OR NOT device_source IN_LIST sources)
-        message(FATAL_ERROR "Review GGML CPU dispatch when updating llama.cpp.")
-    endif()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${source_dir}/${dispatch_source}" "${source_dir}/${device_source}")
-    file(READ "${source_dir}/${dispatch_source}" cpu_code)
-    file(READ "${source_dir}/${device_source}" device_code)
+    mini_read_source(${target} "${dispatch_source}" cpu_code)
+    mini_read_source(${target} "${device_source}" device_code)
 
     # LFM3 inference uses short convolution and attention. Training, vision
     # and other model families' sequence operators have no LFM3 graph nodes.
@@ -433,13 +392,10 @@ function(mini_configure_cpu_dispatch target)
     endif()
     set(generated_dispatch "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-lfm3.c")
     set(generated_device "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-device-lfm3.cpp")
-    file(CONFIGURE OUTPUT "${generated_dispatch}" CONTENT "${cpu_code}" @ONLY)
-    file(CONFIGURE OUTPUT "${generated_device}" CONTENT "${device_code}" @ONLY)
+    mini_write_source(${target} "${dispatch_source}" "${generated_dispatch}" "${cpu_code}")
+    mini_write_source(${target} "${device_source}" "${generated_device}" "${device_code}")
     set_source_files_properties("${generated_dispatch}" TARGET_DIRECTORY ${target}
         PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
-    list(REMOVE_ITEM sources "${dispatch_source}" "${device_source}")
-    list(APPEND sources "${generated_dispatch}" "${generated_device}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
 function(mini_tune_x86_cpu_dispatch variable)
@@ -447,12 +403,6 @@ function(mini_tune_x86_cpu_dispatch variable)
     set(stock_schedule "if (nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {")
     set(chunk_setup "    // Now select a reasonable chunk size.")
     set(row_tiling "    // block-tiling attempt")
-    string(FIND "${cpu_code}" "${stock_schedule}" schedule_pos)
-    string(FIND "${cpu_code}" "${chunk_setup}" chunk_pos)
-    string(FIND "${cpu_code}" "${row_tiling}" tiling_pos)
-    if(schedule_pos EQUAL -1 OR chunk_pos EQUAL -1 OR tiling_pos EQUAL -1)
-        message(FATAL_ERROR "Review the single-token CPU projections when updating llama.cpp.")
-    endif()
 
     set(prefetch_rows [=[#if defined(__AVX512F__)
     if (!params->use_ref && num_rows_per_vec_dot == 1 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
@@ -499,7 +449,7 @@ function(mini_tune_x86_cpu_dispatch variable)
 #endif
 
 ]=])
-    string(REPLACE "${row_tiling}" "${prefetch_rows}${row_tiling}" cpu_code "${cpu_code}")
+    mini_replace_pinned_source(cpu_code "${row_tiling}" "${prefetch_rows}${row_tiling}")
 
     set(shared_tail [=[    if (!params->use_ref && nr1 == 1 && nth == 4 && nr0 >= 2048 &&
             (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) && !ggml_is_numa()) {
@@ -523,13 +473,12 @@ function(mini_tune_x86_cpu_dispatch variable)
     }
 
 ]=])
-    string(REPLACE "${chunk_setup}" "${shared_tail}${chunk_setup}" cpu_code "${cpu_code}")
+    mini_replace_pinned_source(cpu_code "${chunk_setup}" "${shared_tail}${chunk_setup}")
 
     # For a single activation row, give each worker one contiguous weight range.
     # Keep upstream's dynamic dispatch for batched inference and wider pools.
-    string(REPLACE "${stock_schedule}"
-        "if ((nr1 == 1 && nth <= 4) || nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {"
-        cpu_code "${cpu_code}")
+    mini_replace_pinned_source(cpu_code "${stock_schedule}"
+        "if ((nr1 == 1 && nth <= 4) || nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {")
 
     set(pool_member "struct ggml_threadpool {\n")
     set(pool_tail "    enum ggml_status ec;\n};")
@@ -563,8 +512,8 @@ bool mini_cpu_short_decode(const struct ggml_threadpool *pool) {
 
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         set(graph_fusion "static int ggml_cpu_try_fuse_ops(")
-        string(REPLACE "${graph_fusion}" "#include \"lfm3_swiglu_matvec.h\"\n\n${graph_fusion}"
-            cpu_code "${cpu_code}")
+        mini_replace_pinned_source(cpu_code "${graph_fusion}"
+            "#include \"lfm3_swiglu_matvec.h\"\n\n${graph_fusion}")
         set(rms_fusion "    if (node->op == GGML_OP_RMS_NORM) {\n        // RMS_NORM + MUL fusion")
         set(fusion_init "            ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);")
         set(swiglu_init [=[
@@ -586,14 +535,8 @@ bool mini_cpu_short_decode(const struct ggml_threadpool *pool) {
     }
 #endif
 ]=])
-        foreach(anchor graph_fusion rms_fusion fusion_init)
-            string(FIND "${cpu_code}" "${${anchor}}" offset)
-            if(offset EQUAL -1)
-                message(FATAL_ERROR "Review the LFM3 feed-forward graph fusion when updating llama.cpp.")
-            endif()
-        endforeach()
-        string(REPLACE "${rms_fusion}" "${swiglu_fusion}${rms_fusion}" cpu_code "${cpu_code}")
-        string(REPLACE "${fusion_init}" "${fusion_init}\n${swiglu_init}" cpu_code "${cpu_code}")
+        mini_replace_pinned_source(cpu_code "${rms_fusion}" "${swiglu_fusion}${rms_fusion}")
+        mini_replace_pinned_source(cpu_code "${fusion_init}" "${fusion_init}\n${swiglu_init}")
 
         set(pool_free "    ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));")
         set(quantized "    ggml_barrier(params->threadpool);\n\n#if GGML_USE_LLAMAFILE")
@@ -611,17 +554,13 @@ bool mini_cpu_short_decode(const struct ggml_threadpool *pool) {
             cpu_code "${cpu_code}")
         string(REPLACE "${matmul}" "#include \"lfm3_output_cpu.h\"\n\n${matmul}" cpu_code "${cpu_code}")
         set(tiled_matmul "    if (ggml_compute_forward_mul_mat_tiled(params, dst)) {")
-        string(FIND "${cpu_code}" "${tiled_matmul}" offset)
-        if(offset EQUAL -1)
-            message(FATAL_ERROR "Review the LFM3 decode cache when updating llama.cpp.")
-        endif()
         set(prepare_q3 [=[#if MINI_FAST_OUTPUT_KERNEL && MINI_Q3_DECODE
     struct mini_fast_output *output = params->threadpool->fast_output;
     const struct mini_q3_tile *tiles = output && output->q3 ?
         mini_q3_prepare(output->q3, params, src0, src1) : NULL;
 #endif
 ]=])
-        string(REPLACE "${tiled_matmul}" "${prepare_q3}${tiled_matmul}" cpu_code "${cpu_code}")
+        mini_replace_pinned_source(cpu_code "${tiled_matmul}" "${prepare_q3}${tiled_matmul}")
         set(fast_projection [=[    ggml_barrier(params->threadpool);
 
 #if MINI_FAST_OUTPUT_KERNEL
@@ -785,14 +724,9 @@ endfunction()
 
 function(mini_tune_x86_k_quants target)
     get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(quant_dir "ggml-cpu/arch/x86")
     set(quant_source "${quant_dir}/quants.c")
-    if(NOT quant_source IN_LIST sources)
-        message(FATAL_ERROR "Review the x86 quantized kernels when updating llama.cpp.")
-    endif()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${quant_source}")
-    file(READ "${source_dir}/${quant_source}" quant_code)
+    mini_read_source(${target} "${quant_source}" quant_code)
     set(q8_reference "    quantize_row_q8_K_ref(x, y, k);")
     string(FIND "${quant_code}" "${q8_reference}" first)
     string(FIND "${quant_code}" "${q8_reference}" last REVERSE)
@@ -831,15 +765,11 @@ function(mini_tune_x86_k_quants target)
     endforeach()
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-x86-quants-lfm3.c")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT
-        "#include \"lfm3_matvec.h\"\n#include \"lfm3_matvec_vnni.h\"\n${quant_code}" @ONLY)
+    mini_write_source(${target} "${quant_source}" "${generated_source}" "#include \"lfm3_matvec.h\"\n#include \"lfm3_matvec_vnni.h\"\n${quant_code}")
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES INCLUDE_DIRECTORIES "${source_dir}/${quant_dir};${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/backend")
     set_source_files_properties("${generated_source}" "${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-lfm3.c"
         TARGET_DIRECTORY ${target} PROPERTIES COMPILE_DEFINITIONS MINI_GCC_K_QUANTS)
-    list(REMOVE_ITEM sources "${quant_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
 function(mini_replace_pinned_source variable before after)
@@ -853,15 +783,13 @@ endfunction()
 
 function(mini_tune_x86_tiled_offsets target)
     get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(tiled_dir "${source_dir}/ggml-cpu/tiled")
     set(tiled_source "ggml-cpu/tiled/tiled-kernel.cpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${tiled_source}")
-    file(READ "${source_dir}/${tiled_source}" tiled_code)
+    mini_read_source(${target} "${tiled_source}" tiled_code)
     set(offset_loop "    if constexpr (HAS_MIN) {\n        for (int s = 0; s < NB; s++) {")
     string(FIND "${tiled_code}" "${offset_loop}" first)
     string(FIND "${tiled_code}" "${offset_loop}" last REVERSE)
-    if(NOT tiled_source IN_LIST sources OR first EQUAL -1 OR NOT first EQUAL last)
+    if(first EQUAL -1 OR NOT first EQUAL last)
         message(FATAL_ERROR "Review the tiled VNNI weight offsets when updating llama.cpp.")
     endif()
 
@@ -918,24 +846,15 @@ function(mini_tune_x86_tiled_offsets target)
             }]=] "            const __m512i rawi = acc16[t];")
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-tiled-kernel-lfm3.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${tiled_code}" @ONLY)
+    mini_write_source(${target} "${tiled_source}" "${generated_source}" "${tiled_code}")
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES INCLUDE_DIRECTORIES "${tiled_dir}")
-    list(REMOVE_ITEM sources "${tiled_source}")
-    list(APPEND sources "${generated_source}")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
 function(mini_tune_llama_attention target)
-    get_target_property(source_dir ${target} SOURCE_DIR)
-    get_target_property(sources ${target} SOURCES)
     set(cpu_source "ggml-cpu/ops.cpp")
-    if(NOT cpu_source IN_LIST sources)
-        message(FATAL_ERROR "Review the ggml CPU source list when updating llama.cpp.")
-    endif()
 
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source_dir}/${cpu_source}")
-    file(READ "${source_dir}/${cpu_source}" code)
+    mini_read_source(${target} "${cpu_source}" code)
 
     set(kernel [=[
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
@@ -1097,11 +1016,9 @@ extern "C" bool mini_cpu_supports_q8_attention(void) {
     mini_replace_pinned_source(code "${before}" "${after}")
 
     set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/ggml-ops-lfm3.cpp")
-    file(CONFIGURE OUTPUT "${generated_source}" CONTENT "${code}" @ONLY)
+    mini_write_source(${target} "${cpu_source}" "${generated_source}" "${code}")
     set_source_files_properties("${generated_source}" TARGET_DIRECTORY ${target}
         PROPERTIES INCLUDE_DIRECTORIES "${grouped_dir}")
-    list(REMOVE_ITEM sources "${cpu_source}")
-    list(APPEND sources "${generated_source}" "${grouped_dir}/lfm3_q8_attention.c"
+    target_sources(${target} PRIVATE "${grouped_dir}/lfm3_q8_attention.c"
         "${grouped_dir}/lfm3_f16_attention.c")
-    set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()

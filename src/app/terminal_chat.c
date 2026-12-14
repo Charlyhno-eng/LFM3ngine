@@ -61,7 +61,6 @@ typedef struct {
     Text pending;
     MiniResult result;
     MiniEngineStatus status;
-    bool done;
 } Worker;
 
 typedef struct {
@@ -241,7 +240,6 @@ static void *run_worker(void *opaque)
         worker->result = result;
         worker->status = status;
         worker->job = NO_JOB;
-        worker->done = true;
         wake_display(worker->wake_fd);
         if (job == UNLOAD_MODEL) {
             break;
@@ -267,7 +265,6 @@ static bool start_job(Chat *chat, Job job, const char *input)
     worker->job = job;
     worker->input = input;
     worker->result = (MiniResult){0};
-    worker->done = false;
     pthread_cond_signal(&worker->request);
     pthread_mutex_unlock(&worker->lock);
     chat->job = job;
@@ -362,7 +359,7 @@ static bool receive(Chat *chat)
         worker->pending.length = 0;
     }
     const MiniResult result = worker->result;
-    const bool done = worker->done;
+    const bool done = worker->job == NO_JOB;
     const MiniEngineStatus status = worker->status;
     pthread_mutex_unlock(&worker->lock);
     const bool changed = result.stats.tokens != chat->stats.tokens;
@@ -508,8 +505,6 @@ static bool submit(Chat *chat, char *line)
             return false;
         }
         open_model(chat, path, true);
-    } else if (strlen(question) > MINI_QUESTION_BYTES) {
-        chat->notice = "The question is too long for this context.";
     } else if (chat->job != NO_JOB && chat->queued) {
         chat->notice = "One question is already queued.";
         return false;
@@ -627,16 +622,19 @@ static bool layout_transcript(Chat *chat)
 {
     Transcript *view = &chat->transcript;
     // Finish the previous reply before indexing any newly queued turn.
-    int turn = view->laid_out_turns - 1;
-    if (turn >= 0) {
-        const Text *reply = &chat->turns[turn].reply;
-        if (!layout_text(view, reply->bytes, reply->length, &view->reply_offset,
-                         view->laid_out_turns < chat->turn_count || chat->job != GENERATE)) {
-            return false;
+    for (;;) {
+        const int turn = view->laid_out_turns;
+        const bool more_turns = turn < chat->turn_count;
+        if (turn > 0) {
+            const Text *reply = &chat->turns[turn - 1].reply;
+            if (!layout_text(view, reply->bytes, reply->length, &view->reply_offset,
+                             more_turns || chat->job != GENERATE)) {
+                return false;
+            }
         }
-    }
-    while (view->laid_out_turns < chat->turn_count) {
-        turn = view->laid_out_turns;
+        if (!more_turns) {
+            return true;
+        }
         const Turn *message = &chat->turns[turn];
         uint32_t offset = 0;
         if ((turn && !add_transcript_line(view, turn, BLANK_LINE, 0)) ||
@@ -651,12 +649,7 @@ static bool layout_transcript(Chat *chat)
         }
         view->reply_offset = 0;
         ++view->laid_out_turns;
-        if (!layout_text(view, message->reply.bytes, message->reply.length, &view->reply_offset,
-                         view->laid_out_turns < chat->turn_count || chat->job != GENERATE)) {
-            return false;
-        }
     }
-    return true;
 }
 
 static void paint_transcript_line(const Chat *chat, const TranscriptLine *line, int width)
@@ -1081,14 +1074,13 @@ static void read_key(Chat *chat, int kind, wint_t key)
     } else if (kind == OK && key == 21) {
         chat->length = chat->cursor = chat->left = 0;
         chat->draft[0] = L'\0';
-    } else if ((kind == OK && (key == 127 || key == 8)) || (kind == KEY_CODE_YES && key == KEY_BACKSPACE)) {
-        if (chat->cursor) {
-            --chat->cursor;
-            memmove(chat->draft + chat->cursor, chat->draft + chat->cursor + 1,
-                    (chat->length - chat->cursor) * sizeof(wchar_t));
-            --chat->length;
+    } else if ((kind == OK && (key == 4 || key == 127 || key == 8)) ||
+               (kind == KEY_CODE_YES && (key == KEY_DC || key == KEY_BACKSPACE))) {
+        const bool backspace = kind == OK ? key != 4 : key == KEY_BACKSPACE;
+        if (backspace && !chat->cursor) {
+            return;
         }
-    } else if ((kind == OK && key == 4) || (kind == KEY_CODE_YES && key == KEY_DC)) {
+        chat->cursor -= backspace;
         if (chat->cursor < chat->length) {
             memmove(chat->draft + chat->cursor, chat->draft + chat->cursor + 1,
                     (chat->length - chat->cursor) * sizeof(wchar_t));
