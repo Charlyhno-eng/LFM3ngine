@@ -102,9 +102,11 @@ printf '%s\n' 'What is a page cache?' |
 
 ## Response length
 
-LFM3 uses its direct-answer chat template. If the model opens a reasoning
-block, the chat hides it and counts its sampled tokens toward the 1,024-token
-reply limit and generation metrics. The conversation uses a 32,000-token
+LFM3 starts with a hidden reasoning block when space permits. The model
+can close it early. The engine allows up to 96 reasoning tokens and at most
+half the available reply budget. Hidden tokens count toward the 1,024-token
+limit and generation metrics. The first visible word can therefore arrive
+later than the reported first token. The conversation uses a 32,000-token
 context by default.
 
 Set `MINI_CONTEXT` to an integer between 128 and 32,768 to change the

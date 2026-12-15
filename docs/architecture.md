@@ -38,12 +38,12 @@ that index from the last processed byte. The interface uses an atomic
 cancellation flag to stop a response. When input or output is redirected,
 the chat reads and processes questions synchronously.
 
-The engine decodes each question into the conversation sequence, including
-LFM3's empty reasoning block, then shares that prefix with a temporary
-sequence for generation. When the reply contains only visible tokens, the
-engine keeps its decoded attention and convolution state for the next turn.
-If the reply contains hidden reasoning, the engine keeps the state from
-before generation and replays the visible tokens with the next question.
+The engine decodes each question into the conversation sequence, leaving
+LFM3's reasoning block open for chat. Grammar sampling and tiny budgets
+use an empty block. The generation sequence shares the question prefix.
+After hidden reasoning, the next turn replays the closing marker and
+visible reply against that prefix, keeping private tokens out of history.
+For direct answers the engine can reuse the decoded reply state.
 When the turn needs more room or the caller requests a reset, the engine
 clears the context. The terminal marks automatic resets in the transcript.
 

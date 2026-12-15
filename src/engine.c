@@ -33,7 +33,7 @@ enum {
     LFM3_PREFILL_BATCH = 512, RECLAIM_PREFILL_TOKENS = 128,
     LFM3_SHORT_DECODE_CONTEXT = 1024,
     FRAME_SIZE = 32, SYSTEM_SIZE = 96, MAX_AUTO_THREADS = 4,
-    THINK_LIMIT = 256,
+    THINK_LIMIT = 96,
     CHAT_SEQUENCE = 0, GENERATION_SEQUENCE = 1,
 };
 
@@ -50,12 +50,11 @@ static void discard_compute_scratch(struct llama_context *context)
 
 static const char system_message[] =
     "<|im_start|>system\n"
-    "Respond in the language of the latest user message, even if it contains foreign terms. "
-    "French questions get French answers, Spanish questions get Spanish answers, and so on. "
-    "Follow explicit requests for a different language. "
-    "Give complete, accurate answers. "
-    "Develop complex answers in Markdown. Keep simple answers brief. Follow the requested length. "
-    "Read typos in context. Acknowledge receipt briefly when asked.<|im_end|>\n";
+    "Reply in the language of the latest user message unless asked otherwise. "
+    "Follow the requested format and length exactly. "
+    "Check your reasoning before concluding. Respect all constraints and prior context. "
+    "For complex questions, explain the key reasons and give practical steps or a worked example. "
+    "Use Markdown for clarity. Avoid speculation and repetition. Keep simple answers brief.<|im_end|>\n";
 
 struct MiniEngine {
     struct llama_model *model;
@@ -629,7 +628,10 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
     if (question_count <= 0) {
         return result;
     }
-    const int turn_count = engine->start_count + question_count + engine->turn_count;
+    // Leave <think> open for chat. Grammar output must start immediately.
+    const bool reason = !sampling && max_tokens >= 4 && room - question_count >= 2;
+    const int suffix_count = engine->turn_count - reason;
+    const int turn_count = engine->start_count + question_count + suffix_count;
     const int previous_answer = engine->pending_answer_count + engine->end_count;
     const int reply_budget = engine->capacity / 8 < max_tokens ? engine->capacity / 8 : max_tokens;
     const int fresh_room = room - question_count + 1;
@@ -654,7 +656,7 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
     }
     memcpy(prompt + prefix_count, engine->start, sizeof(*prompt) * (size_t)engine->start_count);
     const int turn_start = prefix_count + engine->start_count + question_count;
-    memcpy(prompt + turn_start, engine->turn, sizeof(*prompt) * (size_t)engine->turn_count);
+    memcpy(prompt + turn_start, engine->turn, sizeof(*prompt) * (size_t)suffix_count);
     const int prompt_count = prefix_count + turn_count;
     const enum PrefillStatus prefill = commit(engine, prompt, prompt_count, cancel);
     if (prefill == PREFILL_FAILED) {
@@ -670,6 +672,10 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
     }
 
     int answer_count = 0;
+    // Replay the empty reasoning block before the visible reply on the next turn.
+    if (reason) {
+        engine->answer[answer_count++] = engine->think_end;
+    }
     if (!sampling) {
         llama_sampler_reset(engine->sampler);
         const int recent_start = engine->position > PENALTY_WINDOW ? engine->position - PENALTY_WINDOW : 0;
@@ -690,8 +696,8 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
     llama_memory_seq_cp(memory, CHAT_SEQUENCE, GENERATION_SEQUENCE, -1, -1);
     int position = engine->position;
     llama_token input = LLAMA_TOKEN_NULL;
-    bool thinking = false;
-    bool has_reasoning = false;
+    bool thinking = reason;
+    bool has_reasoning = reason;
     int limit = engine->capacity - position - engine->end_count + 1;
     if (limit > max_tokens) {
         limit = max_tokens;

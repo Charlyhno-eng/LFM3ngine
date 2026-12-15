@@ -138,10 +138,10 @@ struct llama_sampler *mini_chat_sampler_init(const struct llama_vocab *vocab, ui
         return chain;
     }
 
-    // LiquidAI's general chat defaults for LFM3. The shortlist relies on
-    // this repeat penalty and its history length.
+    // Use a light penalty so explanations can reuse key terms. The shortlist needs
+    // a non-decreasing penalty factor (at least one) and a bounded history.
     const int size = llama_vocab_n_tokens(vocab);
-    llama_sampler_chain_add(chain, llama_sampler_init_penalties(size, PENALTY_WINDOW, 1.1f, 0.0f, 0.0f));
+    llama_sampler_chain_add(chain, llama_sampler_init_penalties(size, PENALTY_WINDOW, 1.03f, 0.0f, 0.0f));
     llama_sampler_chain_add(chain, llama_sampler_init_top_k(TOP_K));
     llama_sampler_chain_add(chain, llama_sampler_init_temp(0.1f));
     llama_sampler_chain_add(chain, llama_sampler_init_dist(seed));
