@@ -64,7 +64,8 @@ static bool mini_q3_digest(const struct mini_q3_disk *disk, const void *data, si
 // Bump the filename version whenever packing, fitting or bias arithmetic changes.
 static bool mini_q3_restore(const struct mini_q3_disk *disk, struct mini_q3_part *part,
                             int index, int worker, const struct ggml_tensor *weights,
-                            const float *importance, const float *mean, void *tiles, float *bias) {
+                            const float *importance, const float *mean, void *tiles, float *bias,
+                            struct mini_q3_view *view) {
     struct mini_q3_record *key = &part->key;
     key->width = weights->ne[0];
     key->rows = weights->ne[1] / 4;
@@ -98,17 +99,29 @@ static bool mini_q3_restore(const struct mini_q3_disk *disk, struct mini_q3_part
         part->save = ready;
         return false;
     }
-    bool hit = ready && !memcmp(key, &record, offsetof(struct mini_q3_record, tiles)) &&
-               read(fd, part->tiles, part->bytes) == (ssize_t)part->bytes &&
-               read(fd, part->bias, part->bias_bytes) == (ssize_t)part->bias_bytes &&
-               mini_q3_digest(disk, part->tiles, part->bytes, key->tiles) &&
-               mini_q3_digest(disk, part->bias, part->bias_bytes, key->bias) &&
-               !memcmp(key, &record, sizeof(record));
-    close(fd);
-    if (!hit) {
-        memset(part->bias, 0, part->bias_bytes);
+    const size_t length = sizeof(record) + part->bytes + part->bias_bytes;
+    if (!ready || st.st_size != (off_t)length ||
+        memcmp(key, &record, offsetof(struct mini_q3_record, tiles))) {
+        close(fd);
+        return false;
     }
-    return hit;
+    void *mapping = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapping == MAP_FAILED) {
+        return false;
+    }
+    const char *data = (const char *)mapping + sizeof(record);
+    if (!mini_q3_digest(disk, data, part->bytes, key->tiles) ||
+        !mini_q3_digest(disk, data + part->bytes, part->bias_bytes, key->bias) ||
+        memcmp(key, &record, sizeof(record))) {
+        munmap(mapping, length);
+        return false;
+    }
+    view->mapping = mapping;
+    view->length = length;
+    view->tiles = (const struct mini_q3_tile *)data;
+    view->bias = (const float *)(data + part->bytes);
+    return true;
 }
 
 static void mini_q3_save(const struct mini_q3_disk *disk, struct mini_q3_part *part) {

@@ -188,4 +188,9 @@ The directory must be an absolute path owned by the current user with
 no access for group or others. Files are created once. An unavailable
 cache, changed input statistics, different weights or damaged data
 trigger normal computation for the affected rows. To refresh existing
-files, start with an empty directory. [Measurements](optimization/lfm3-five-2026-12-14.md)
+files, start with an empty directory.
+
+A cache hit maps the verified files read-only. This lets Linux reclaim
+their pages under memory pressure. Leave the files unchanged until all
+sessions using them have unloaded the model. Truncating a mapped file
+can crash a running session. [Measurements](optimization/lfm3-five-2026-12-14.md)

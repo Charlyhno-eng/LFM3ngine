@@ -12,6 +12,15 @@ struct mini_q3_tile {
 enum { MINI_Q3_TILES_PER_BLOCK = QK_K / 32 };
 _Static_assert(sizeof(struct mini_q3_tile) == 208, "Unexpected Q3 tile padding");
 
+// A single matrix can mix verified file slices and freshly packed rows.
+// Each worker keeps the same slice throughout the conversation.
+struct mini_q3_view {
+    const struct mini_q3_tile *tiles;
+    const float *bias;
+    void *mapping;
+    size_t length;
+};
+
 #ifdef __linux__
 #include "lfm3_q3_disk.h"
 #endif
@@ -24,12 +33,19 @@ struct mini_q3_cache {
     struct {
         const struct ggml_tensor *source;
         struct mini_q3_tile *tiles;
+        struct mini_q3_view views[4];
     } matrices[160];
 };
 
 static void mini_q3_free(struct mini_q3_cache *cache) {
     if (cache) {
         for (int i = 0; i < cache->count; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                struct mini_q3_view *view = &cache->matrices[i].views[j];
+                if (view->mapping) {
+                    munmap(view->mapping, view->length);
+                }
+            }
             free(cache->matrices[i].tiles);
         }
 #ifdef __linux__
@@ -226,7 +242,7 @@ static inline void mini_expand_q4(const block_q4_K *input, __m512 *values) {
 
 // Build on the first visit, including batched prefill. The original matrix
 // remains available for prompt batches. Each worker writes complete tiles.
-static const struct mini_q3_tile *mini_q3_prepare(struct mini_q3_cache *cache,
+static const struct mini_q3_view *mini_q3_prepare(struct mini_q3_cache *cache,
         const struct ggml_compute_params *params, const struct ggml_tensor *weights, const struct ggml_tensor *input) {
     if (!cache || params->nth != 4 || params->use_ref ||
         (weights->type != GGML_TYPE_Q4_K && weights->type != GGML_TYPE_Q6_K) ||
@@ -245,7 +261,8 @@ static const struct mini_q3_tile *mini_q3_prepare(struct mini_q3_cache *cache,
     const int index = cache->count;
     for (int i = 0; i < index; ++i) {
         if (cache->matrices[i].source == weights) {
-            return cache->matrices[i].tiles;
+            const struct mini_q3_view *view = &cache->matrices[i].views[params->ith];
+            return view->tiles ? view : NULL;
         }
     }
     if (index >= (int)(sizeof(cache->matrices) / sizeof(cache->matrices[0]))) {
@@ -274,27 +291,30 @@ static const struct mini_q3_tile *mini_q3_prepare(struct mini_q3_cache *cache,
         {
             storage = malloc(size);
         }
-        if (storage) {
-            memset((char *)storage + bytes, 0, weights->ne[1] * sizeof(float));
-        }
         cache->matrices[index].tiles = storage;
         ++cache->count;
     }
     ggml_barrier(params->threadpool);
     struct mini_q3_tile *tiles = cache->matrices[index].tiles;
+    struct mini_q3_view *view = &cache->matrices[index].views[params->ith];
     if (tiles) {
         __m512 values[QK_K / 16];
         float importance[7680], mean[7680];
         float *bias = (float *)(tiles + count / 16 * MINI_Q3_TILES_PER_BLOCK);
+        const int rows = weights->ne[1] / 4;
+        view->tiles = tiles + params->ith * (rows / 16 * blocks * MINI_Q3_TILES_PER_BLOCK);
+        view->bias = bias + params->ith * rows;
         mini_q3_importance(input, importance, mean, weights->ne[0]);
 #ifdef __linux__
         struct mini_q3_part part = {0};
         if (cache->disk.crypto && mini_q3_restore(&cache->disk, &part, index, params->ith,
-                                                  weights, importance, mean, tiles, bias)) {
+                                                  weights, importance, mean, tiles, bias, view)) {
             ggml_barrier(params->threadpool);
-            return tiles;
+            return view;
         }
 #endif
+        // Leave fallback pages untouched for workers with a cache hit.
+        memset(bias + params->ith * rows, 0, rows * sizeof(float));
         // Pad the lookup tables so center + [-5, 2] needs no per-scale clamp.
         float scale_storage[140], inverse_storage[140];
         float *scales = scale_storage + 5, *inverses = inverse_storage + 5;
@@ -332,7 +352,7 @@ static const struct mini_q3_tile *mini_q3_prepare(struct mini_q3_cache *cache,
 #endif
         ggml_barrier(params->threadpool);
     }
-    return tiles;
+    return tiles ? view : NULL;
 }
 
 static void mini_q3_rows(const struct mini_q3_tile *tile, const block_q8_K *input,

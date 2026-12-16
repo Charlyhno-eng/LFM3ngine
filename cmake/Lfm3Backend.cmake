@@ -556,7 +556,7 @@ bool mini_cpu_short_decode(const struct ggml_threadpool *pool) {
         set(tiled_matmul "    if (ggml_compute_forward_mul_mat_tiled(params, dst)) {")
         set(prepare_q3 [=[#if MINI_FAST_OUTPUT_KERNEL && MINI_Q3_DECODE
     struct mini_fast_output *output = params->threadpool->fast_output;
-    const struct mini_q3_tile *tiles = output && output->q3 ?
+    const struct mini_q3_view *view = output && output->q3 ?
         mini_q3_prepare(output->q3, params, src0, src1) : NULL;
 #endif
 ]=])
@@ -565,14 +565,12 @@ bool mini_cpu_short_decode(const struct ggml_threadpool *pool) {
 
 #if MINI_FAST_OUTPUT_KERNEL
 #if MINI_Q3_DECODE
-    if (tiles && ggml_is_vector(src1) && ggml_is_vector(dst) && ggml_is_contiguous(dst) &&
+    if (view && ggml_is_vector(src1) && ggml_is_vector(dst) && ggml_is_contiguous(dst) &&
         vec_dot_type == GGML_TYPE_Q8_K && (src1->type != vec_dot_type || ggml_is_contiguous(src1))) {
         const int rows = ne0 / nth;
         const int blocks = ne00 / QK_K;
         const void *input = src1->type == vec_dot_type ? src1->data : params->wdata;
-        const int stride = rows / 16 * blocks * MINI_Q3_TILES_PER_BLOCK;
-        const float *bias = (const float *)(tiles + nth * stride);
-        mini_q3_rows(tiles + ith * stride, input, blocks, bias + ith * rows, (float *)dst->data + ith * rows, rows);
+        mini_q3_rows(view->tiles, input, blocks, view->bias, (float *)dst->data + ith * rows, rows);
         return;
     }
 #endif
